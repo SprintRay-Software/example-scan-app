@@ -635,9 +635,10 @@ three parts:
     URL, headers, body) and the **complete response** (status, headers, body, duration). Bodies are
     pretty-printed and copyable; the S3 PUT body is shown as `<binary N bytes>`.
   - **Log** — the same timestamped step/ok/fail/info stream the CLI prints.
-- **Left, at the bottom — OTA simulator.** The live `/update/status` of the local service and the
-  simulator-only switches of the app update: download mode and speed, restart delay, port switch,
-  whether ScanPro reports itself running, a forced failure or stall, and the other fault cases.
+- **Left, at the bottom — OTA simulator.** The live `/update/status` of the local service, with
+  the `sessionId` of the current update, and the simulator-only switches of the app update: the
+  contract version to play, download mode and speed, restart delay, port switch, whether ScanPro
+  reports itself running, a forced failure or stall, and the other fault cases.
   See [OTA (update)](#ota-update).
 
 **Launch from the browser.** The app registers itself as the OS handler for the URL scheme
@@ -895,7 +896,7 @@ you find out here that the payload is malformed, instead of watching a scanner s
 
 ## OTA (update)
 
-The local service also simulates the **app update** of `ScanPro_OTA_API.md` (v1.1): the web app
+The local service also simulates the **app update** of `ScanPro_OTA_API.md` (v1.2): the web app
 tells the service to download a new ScanPro installer, then to install it, and follows both steps by
 polling. Use it to build and test the Scan tab's update flow (download → install → progress →
 result, page reload, port change, failures) before any Allied Star build exists.
@@ -912,15 +913,16 @@ default**: no network, with progress that pretends to fetch the real installer's
 
 | | Method | Path | Answers |
 |---|---|---|---|
-| 1 | `POST` | `/scanpro/v1/update` | at once: `200 { action, target, phase, fromVersion, toVersion }` |
-| 2 | `GET` | `/scanpro/v1/update/status` | `{ action, target, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }` |
+| 1 | `POST` | `/scanpro/v1/update` | at once: `200 { action, target, sessionId, phase, fromVersion, toVersion }` |
+| 2 | `GET` | `/scanpro/v1/update/status` | `{ action, target, sessionId, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }` |
 
-The request body is `{ action, target, package }`:
+The request body is `{ action, target, sessionId, package }`:
 
 ```json
 {
   "action": "download",
   "target": "app",
+  "sessionId": "3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55",
   "package": {
     "version": "1.0.45.0",
     "url": "https://cdn.example.com/scanos/ScanOS_1.0.45.0.exe",
@@ -932,6 +934,13 @@ The request body is `{ action, target, package }`:
 `action` is `download` or `install`. The install call sends **the same `target` and `package`**
 as the download. That is how the service finds the package it downloaded. `md5` is optional, and
 compared case-insensitively.
+
+**`sessionId` is required** (new in v1.2). The web app makes one UUID per update and sends it with
+every `POST /update` of that update: the download, a retry of the same download, and the install.
+The service does not make or change it. It returns it in the response and in `/update/status`
+(`null` there until an update has run), keeps it on disk, and stamps it on every
+[telemetry event](#telemetry) of the step, so the events of one update can be put together. A
+missing `sessionId`, or one that is not a UUID, is a `400 E_INVALID_ARGUMENT`.
 
 ### Phases
 
@@ -959,9 +968,11 @@ the restart.
 
 **Package retention** follows §4.4. There is one package per target, deleted after a successful
 install or a verify failure, and kept after any other install failure, so `install` can simply be
-called again. Downloading the same package again answers `phase: "downloaded"` at once.
+called again. Downloading the same package again answers `phase: "downloaded"` at once, with the
+`sessionId` that was saved with the package and not the one of this request: nothing was
+downloaded, so it is still the earlier download.
 
-**On disk.** The status and the package live under the state dir
+**On disk.** The status, its `sessionId` included, and the package live under the state dir
 (`~/.sprintray-scanpro-example/ota/`; the user-data dir in the desktop app; `--state-dir` or
 `$SCANPRO_STATE_DIR` to move it). They survive the simulated restart and a restart of the
 simulator itself, and the status stays until the next accepted `POST /update`. A refused POST
@@ -991,7 +1002,7 @@ Request errors use the same envelope as `/start`, with the contract's codes:
 
 | Status | `code` | When |
 |---|---|---|
-| `400` | `E_INVALID_ARGUMENT` | bad JSON; `action` / `target` not one of the values; `package` missing; `version` or `url` missing or empty; `url` not an absolute `https://` URL; `md5` given but not 32 hex characters |
+| `400` | `E_INVALID_ARGUMENT` | bad JSON; `action` / `target` not one of the values; `sessionId` missing or not a UUID; `package` missing; `version` or `url` missing or empty; `url` not an absolute `https://` URL; `md5` given but not 32 hex characters |
 | `400` | `E_SCAN_NOT_INSTALLED` | `/status` would say `installed: false` |
 | `400` | `E_UPDATE_UNSUPPORTED` | `target: "firmware"` (not simulated), or `--ota-unsupported` |
 | `400` | `E_UPDATE_IN_PROGRESS` | a download or install is already running |
@@ -1027,33 +1038,38 @@ refuses with `E_SCAN_NOT_INSTALLED` otherwise.
 ```sh
 B=http://127.0.0.1:29083/scanpro/v1
 PKG='{"version":"1.0.45.0","url":"https://cdn.example.com/scanos/ScanOS_1.0.45.0.exe","md5":"ddb59700ca49a13e3d2ef95756dc6ec5"}'
+SID=3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55     # the web makes one per update: uuidgen | tr A-Z a-z
 
 # 1. download — answers at once
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"download\",\"target\":\"app\",\"package\":$PKG}"
-# {"action":"download","target":"app","phase":"downloading","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+  -d "{\"action\":\"download\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55","phase":"downloading","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+
+#    Without a sessionId the request is refused:
+# {"error":{"code":"E_INVALID_ARGUMENT","message":"`sessionId` is required and must be a UUID"}}
 
 # 2. close the page: send nothing for a while. Then a fresh client reads the status once:
 sleep 4; curl -s $B/update/status
-# {"action":"download","target":"app","phase":"downloading","percent":38,...,"startedAt":"…:48.344+08:00",...}
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-…","phase":"downloading","percent":38,...,"startedAt":"…:20.620+08:00",...}
 
 # 3. ~10 s later
 curl -s $B/update/status
-# {"action":"download","target":"app","phase":"downloaded","percent":100,...}
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-…","phase":"downloaded","percent":100,...}
 
-#    Optional: stop the simulator (Ctrl+C) and start it again. The status is still "downloaded".
+#    Optional: stop the simulator (Ctrl+C) and start it again. The status is still "downloaded",
+#    with the same sessionId, which is how a reloaded page learns the id to send with the install.
 
 # 4. install while ScanPro "runs" (simulator switch) → refused
 curl -s -X POST $B/_sim -H 'Content-Type: application/json' -d '{"scanPro":{"running":true}}' >/dev/null
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"install\",\"target\":\"app\",\"package\":$PKG}"
+  -d "{\"action\":\"install\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
 # {"error":{"code":"E_SCAN_ALREADY_RUNNING","message":"ScanPro is running; close it before installing"}}
 curl -s -X POST $B/_sim -H 'Content-Type: application/json' -d '{"scanPro":{"running":null}}' >/dev/null
 
-# 5. install
+# 5. install — the same sessionId as the download
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"install\",\"target\":\"app\",\"package\":$PKG}"
-# {"action":"install","target":"app","phase":"verifying","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+  -d "{\"action\":\"install\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
+# {"action":"install","target":"app","sessionId":"3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55","phase":"verifying","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
 ```
 
 Polling it every second, re-probing the range whenever the port stops answering, as the Scan tab
@@ -1082,6 +1098,7 @@ panel shows the live `/update/status` and changes the switches at runtime.
 
 | Flag | Effect |
 |---|---|
+| `--ota-contract <1.2\|1.1>` | the contract version to play (default 1.2). `1.1` is a local server released before `sessionId`: it accepts the field and ignores it (missing or malformed is fine too), returns no `sessionId` in the response or in `/update/status`, and sends no `app.update_*` events. Use it to check the web app against a service that was not updated |
 | `--real-download` | really download `package.url` (default: simulated) |
 | `--download-speed <MB/s>` | simulated speed, or a throttle on the real download (default 64) |
 | `--simulated-size <MB>` | size the simulated download pretends to fetch (default 2150) |
@@ -1089,7 +1106,7 @@ panel shows the live `/update/status` and changes the switches at runtime.
 | `--port-switch` / `--restart-port <n>` | come back from the restart on the next port up / on this port |
 | `--fail <spec>` | force a failure: `[download.\|install.]<phase>:<E_CODE>[@percent]`, phase `downloading` \| `verifying` \| `installing` \| `restarting` — e.g. `downloading:E_DOWNLOAD_FAILED@30`, `install.verifying:E_VERIFY_FAILED`, `installing:E_USER_CANCELLED` |
 | `--fail-once <spec>` | the same, only the first time, so the retry succeeds |
-| `--stall <spec>` | freeze progress **and `updatedAt`**: `[download.\|install.]<phase>[:<s>]`. Without seconds it stalls until cleared through `/_sim` or the panel. Progress phases stall at 30 % |
+| `--stall <spec>` | freeze progress **and `updatedAt`**: `[download.\|install.]<phase>[:<s>]`. Without seconds it stalls until cleared through `/_sim` or the panel. Progress phases stall at 30 %. A stall **with seconds** at `downloading` also plays a lost network: `app.update_download_paused` when it starts, `app.update_download_resumed` when it lifts |
 | `--bad-signature` | the Authenticode check fails → `E_VERIFY_FAILED` at the install's `verifying` |
 | `--version-mismatch` | the installer "succeeds" but the new service reports the old version → `E_INSTALL_FAILED` |
 | `--ota-unsupported` | every `POST /update` → `E_UPDATE_UNSUPPORTED` |
@@ -1111,7 +1128,7 @@ curl -s -X POST $B/_sim -d '{"stall":null}'                      # release a sta
 curl -s -X POST $B/_sim/reset                                    # no update, no package, configured version
 ```
 
-The body takes the same keys as the switches (`downloadMode`, `downloadBytesPerSec`, `fail`,
+The body takes the same keys as the switches (`contract`, `downloadMode`, `downloadBytesPerSec`, `fail`,
 `failOnce`, `stall`, `portSwitch`, `restartPort`, `restartDelayMs`, `signatureInvalid`,
 `versionMismatch`, `unsupported`, `noUpdateRoute`, `inactiveSession`, `scanPro: { installed,
 running }`, …). An unknown key is a `400`, not a silent no-op. The route still works while
@@ -1131,9 +1148,15 @@ That is the same "close ScanOS to install" path the Scan tab has to handle.
 - **The Authenticode check is a switch** (`--bad-signature`), not a signature check.
 - **`restarting` is held visible** for 2.5 s before the server goes down, so a 2 s poller sees it.
   A real service may go down without ever reporting it; the Scan tab must cope with both.
-- **An interrupted download resumes** by default (`--interrupted-download` picks).
-- **`app.exited { reason: "update" }`** is sent when the *service* goes down for the replacement.
-  ScanPro itself is never running during an install (that is `E_SCAN_ALREADY_RUNNING`).
+- **An interrupted download resumes** by default (`--interrupted-download` picks). The download
+  that carries on is the same step: it sends no second `app.update_download_started`, and no
+  `_paused` / `_resumed` for the restart, because the simulated process is killed, not stopped.
+- **Reset OTA state** (`/_sim/reset`, `--ota-reset`) drops a running step without its `_completed`
+  event. A real service has no such action.
+- **A lost network is a timed stall.** `app.update_download_paused` / `_resumed` are sent around a
+  `--stall downloading:<s>`, not when a real download loses its connection (that one fails with
+  `E_DOWNLOAD_FAILED`). A stall without seconds is a download that hangs and sends neither.
+- **`--ota-contract 1.1`** plays an older service. A real one is whatever build is installed.
 - **`http://` package URLs** are refused like the contract says, unless `--allow-http-package`.
 - **The switches and `/_sim`** exist only here.
 
@@ -1145,8 +1168,34 @@ These events go to SprintRay's telemetry endpoint:
 |---|---|---|
 | `scanner.connected` | every time the app is launched with a case — stamped at the launch, sent once the code has been exchanged | `{ connection, firmwareVersion }` |
 | `local_server.port_unavailable` | the whole port range is taken, so the local service never starts (see [above](#when-every-port-is-taken)) | `{ portRangeStart, portRangeEnd, attempted, lastErrorCode }` |
-| `app.exited` | the service goes down to be replaced by a simulated [OTA](#ota-update) install | `{ reason: "update", uptimeSec }` |
-| `app.updated` | a simulated install ends: success when the new service first starts, failure when the install step fails | `{ fromVersion, toVersion, durationMs, result, errorCode?, trigger: "sprintray" }` |
+| `app.update_download_started` | a simulated [OTA](#ota-update) download is accepted and starts, a re-download after a failure included. Not sent when the package is already on disk | `{ toVersion, fromVersion? }` |
+| `app.update_download_paused` | a timed stall begins while downloading (a lost network) | `{ toVersion, reason: "network_lost" }` |
+| `app.update_download_resumed` | that stall lifts | `{ toVersion }` |
+| `app.update_download_completed` | the download step ends: package verified, or the step failed | `{ toVersion, result, errorCode?, durationMs, downloadedBytes?, httpStatus? }` |
+| `app.update_install_started` | an install is accepted and starts | `{ toVersion, fromVersion? }` |
+| `app.update_install_completed` | the install step ends: success when the new service first starts, failure when the install step fails or the new service finds it did not take | `{ toVersion, result, errorCode?, durationMs }` |
+
+The six `app.update_*` events are the OTA contract's (§4.6). They are sent by the local service
+with nobody signed in, so like `local_server.port_unavailable` they carry no `userId` and no
+`scanner`. Their `sessionId` is the one the web app sent with the `POST /update` that started the
+step, as it was sent, not this app's own run id; the service that comes back after the install
+reads it from disk. With `--ota-contract 1.1` none of them is sent.
+
+- **Every `_started` is followed by exactly one `_completed`.** A failure has no event of its own:
+  it is the `_completed` event with `result: "failed"` and the `errorCode` that
+  `/update/status` reports as `error.code`. `result` is `success` or `failed`.
+- **`severity`** is `error` on a failed `_completed`, `warning` on `_paused`, `info` otherwise.
+- **`eventData` holds the contract's fields and no other**: no `target` (the event name says what
+  is updated), no package URL, no file path, no error text. An optional field with no value is left
+  out, never sent as `null`: `fromVersion` is missing when the installed version cannot be read.
+- **`toVersion`** is `package.version`. **`durationMs`** counts from the step's `_started`: a
+  download's includes its pauses, an install's runs across the restart to the moment the new
+  service decided the result.
+- **`downloadedBytes`** is sent on success and is the package size (the pretended size for a
+  simulated download). **`httpStatus`** is sent when the package server answered a real download
+  with an error status.
+- Not sent by this simulator: `exitCode` (no installer runs), and any `reason` but `network_lost`
+  (the contract also has `service_stopped`, `os_sleep` and `os_shutdown`).
 
 **There is nothing to configure.** The endpoint is a **path on the same API gateway** as the token
 exchange and the uploads, behind the **same `SCANPRO_API_KEY`**, so it is derived from the origin

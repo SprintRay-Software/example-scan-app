@@ -588,8 +588,9 @@ npm run app -- --env-file=.env.qa        # 也可以用 SCANPRO_ENV_FILE=.env.qa
     与**完整 response**(status、headers、body、耗时);body 会格式化并可复制,S3 PUT 的 body 显示为
     `<binary N bytes>`。
   - **Log** —— 与命令行一致的带时间戳 step/ok/fail/info 流。
-- **左侧底部 —— OTA simulator。** 本机服务实时的 `/update/status`,以及应用更新的模拟器开关:下载方式与速度、
-  重启停机时长、换端口、ScanPro 是否报告为运行中、强制失败或卡住,以及其他故障情形。见 [OTA(更新)](#ota更新)。
+- **左侧底部 —— OTA simulator。** 本机服务实时的 `/update/status`(含当前更新的 `sessionId`),以及应用更新的
+  模拟器开关:要扮演的契约版本、下载方式与速度、重启停机时长、换端口、ScanPro 是否报告为运行中、强制失败或卡住,
+  以及其他故障情形。见 [OTA(更新)](#ota更新)。
 
 **从浏览器拉起。** 应用会把自身注册为该 URL scheme 的系统处理器(`app.setAsDefaultProtocolClient`),
 因此在 SprintRay 网页点击 **OR Scan** 可直接拉起它 —— 深链会落入启动 URL 输入框并自动解析。右上角
@@ -820,7 +821,7 @@ curl -s -X POST http://127.0.0.1:29083/scanpro/v1/start \
 
 ## OTA(更新)
 
-本机服务还模拟了 `ScanPro_OTA_API.md`(v1.1)定义的**应用更新**:Web 端让服务先下载新的 ScanPro 安装包、
+本机服务还模拟了 `ScanPro_OTA_API.md`(v1.2)定义的**应用更新**:Web 端让服务先下载新的 ScanPro 安装包、
 再安装,两步都通过轮询跟进。在 Allied Star 交付任何构建之前,可以用它开发和测试 Scan tab 的更新流程(下载 →
 安装 → 进度 → 结果、刷新页面、端口变化、各种失败)。
 
@@ -833,15 +834,16 @@ curl -s -X POST http://127.0.0.1:29083/scanpro/v1/start \
 
 | | 方法 | 路径 | 返回 |
 |---|---|---|---|
-| 1 | `POST` | `/scanpro/v1/update` | 立即返回 `200 { action, target, phase, fromVersion, toVersion }` |
-| 2 | `GET` | `/scanpro/v1/update/status` | `{ action, target, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }` |
+| 1 | `POST` | `/scanpro/v1/update` | 立即返回 `200 { action, target, sessionId, phase, fromVersion, toVersion }` |
+| 2 | `GET` | `/scanpro/v1/update/status` | `{ action, target, sessionId, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }` |
 
-请求体为 `{ action, target, package }`:
+请求体为 `{ action, target, sessionId, package }`:
 
 ```json
 {
   "action": "download",
   "target": "app",
+  "sessionId": "3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55",
   "package": {
     "version": "1.0.45.0",
     "url": "https://cdn.example.com/scanos/ScanOS_1.0.45.0.exe",
@@ -852,6 +854,11 @@ curl -s -X POST http://127.0.0.1:29083/scanpro/v1/start \
 
 `action` 为 `download` 或 `install`。install 请求带**与下载时相同的 `target` 和 `package`**,服务据此找到已下载的
 包。`md5` 可选,比较时不区分大小写。
+
+**`sessionId` 必填**(v1.2 新增)。Web 端为每一次更新生成一个 UUID,并在这次更新的每一个 `POST /update` 中带上:
+下载、同一下载的重试,以及安装。服务不生成也不修改它:在响应和 `/update/status` 中原样返回(从未执行过更新时
+状态里为 `null`),落盘保存,并打在这一步的每一个[遥测事件](#遥测)上,这样一次更新的事件可以串在一起。
+缺少 `sessionId` 或不是 UUID,返回 `400 E_INVALID_ARGUMENT`。
 
 ### 阶段
 
@@ -876,9 +883,10 @@ install    verifying ─▶ installing ─▶ restarting ─▶ (服务被替换
 `completed` 或 `failed / E_INSTALL_FAILED`。内存中的状态不会跨越重启,只有模拟器开关会保留。
 
 **包的保留**遵循 §4.4:每个 target 只保留一个包;安装成功或校验失败后删除,其他原因的安装失败则保留,可直接再次
-调用 `install`。再次下载同一个包会立即返回 `phase: "downloaded"`。
+调用 `install`。再次下载同一个包会立即返回 `phase: "downloaded"`,带的是随包保存的 `sessionId`,而不是这次请求的:
+没有重新下载,所以它仍然是之前那次下载。
 
-**落盘位置。** 状态和包保存在 state 目录下(`~/.sprintray-scanpro-example/ota/`;桌面应用中为 user-data 目录;
+**落盘位置。** 状态(含 `sessionId`)和包保存在 state 目录下(`~/.sprintray-scanpro-example/ota/`;桌面应用中为 user-data 目录;
 可用 `--state-dir` 或 `$SCANPRO_STATE_DIR` 修改)。它们在模拟重启和模拟器自身重启后都还在,状态保留到下一次被接受的
 `POST /update`;被拒绝的 POST(任何 4xx)不会改动它。更新之后,`/status.version` 一直报告已安装的版本;传
 `--version` 可以从指定版本重新开始,`--ota-reset` 会清掉所有更新记录。
@@ -900,7 +908,7 @@ install    verifying ─▶ installing ─▶ restarting ─▶ (服务被替换
 
 | 状态码 | `code` | 何时 |
 |---|---|---|
-| `400` | `E_INVALID_ARGUMENT` | JSON 不合法;`action` / `target` 取值不对;缺少 `package`;`version` 或 `url` 缺失或为空;`url` 不是 `https://` 绝对地址;给了 `md5` 但不是 32 位十六进制 |
+| `400` | `E_INVALID_ARGUMENT` | JSON 不合法;`action` / `target` 取值不对;`sessionId` 缺失或不是 UUID;缺少 `package`;`version` 或 `url` 缺失或为空;`url` 不是 `https://` 绝对地址;给了 `md5` 但不是 32 位十六进制 |
 | `400` | `E_SCAN_NOT_INSTALLED` | `/status` 会报 `installed: false` |
 | `400` | `E_UPDATE_UNSUPPORTED` | `target: "firmware"`(未模拟),或 `--ota-unsupported` |
 | `400` | `E_UPDATE_IN_PROGRESS` | 已有下载或安装在进行 |
@@ -933,33 +941,38 @@ npm run serve -- --installed --version 1.0.44.9 --simulated-size 200 --download-
 ```sh
 B=http://127.0.0.1:29083/scanpro/v1
 PKG='{"version":"1.0.45.0","url":"https://cdn.example.com/scanos/ScanOS_1.0.45.0.exe","md5":"ddb59700ca49a13e3d2ef95756dc6ec5"}'
+SID=3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55     # Web 端每次更新生成一个:uuidgen | tr A-Z a-z
 
 # 1. 下载 —— 立即返回
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"download\",\"target\":\"app\",\"package\":$PKG}"
-# {"action":"download","target":"app","phase":"downloading","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+  -d "{\"action\":\"download\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55","phase":"downloading","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+
+#    不带 sessionId 的请求会被拒绝:
+# {"error":{"code":"E_INVALID_ARGUMENT","message":"`sessionId` is required and must be a UUID"}}
 
 # 2. 关闭页面:一段时间内什么都不发,然后由一个全新的客户端读一次状态
 sleep 4; curl -s $B/update/status
-# {"action":"download","target":"app","phase":"downloading","percent":38,...,"startedAt":"…:48.344+08:00",...}
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-…","phase":"downloading","percent":38,...,"startedAt":"…:20.620+08:00",...}
 
 # 3. 约 10 s 后
 curl -s $B/update/status
-# {"action":"download","target":"app","phase":"downloaded","percent":100,...}
+# {"action":"download","target":"app","sessionId":"3f0c6c0e-…","phase":"downloaded","percent":100,...}
 
-#    可选:停掉模拟器(Ctrl+C)再启动,状态仍然是 "downloaded"。
+#    可选:停掉模拟器(Ctrl+C)再启动,状态仍然是 "downloaded",sessionId 也不变 ——
+#    刷新后的页面就是这样知道安装时该带哪个 id 的。
 
 # 4. ScanPro "运行中"(模拟器开关)时安装 → 被拒绝
 curl -s -X POST $B/_sim -H 'Content-Type: application/json' -d '{"scanPro":{"running":true}}' >/dev/null
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"install\",\"target\":\"app\",\"package\":$PKG}"
+  -d "{\"action\":\"install\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
 # {"error":{"code":"E_SCAN_ALREADY_RUNNING","message":"ScanPro is running; close it before installing"}}
 curl -s -X POST $B/_sim -H 'Content-Type: application/json' -d '{"scanPro":{"running":null}}' >/dev/null
 
-# 5. 安装
+# 5. 安装 —— 与下载相同的 sessionId
 curl -s -X POST $B/update -H 'Content-Type: application/json' \
-  -d "{\"action\":\"install\",\"target\":\"app\",\"package\":$PKG}"
-# {"action":"install","target":"app","phase":"verifying","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
+  -d "{\"action\":\"install\",\"target\":\"app\",\"sessionId\":\"$SID\",\"package\":$PKG}"
+# {"action":"install","target":"app","sessionId":"3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55","phase":"verifying","fromVersion":"1.0.44.9","toVersion":"1.0.45.0"}
 ```
 
 每秒轮询一次,端口不再响应时重新探测区间 —— Scan tab 也必须这样做:
@@ -986,6 +999,7 @@ $ curl -s http://127.0.0.1:29084/scanpro/v1/status
 
 | 参数 | 作用 |
 |---|---|
+| `--ota-contract <1.2\|1.1>` | 要扮演的契约版本(默认 1.2)。`1.1` 是在 `sessionId` 之前发布的本机服务:接受该字段但忽略它(缺失或格式不对也可以),响应和 `/update/status` 中都不返回 `sessionId`,也不发送任何 `app.update_*` 事件。用它检查 Web 端对未升级的服务是否仍然可用 |
 | `--real-download` | 真正下载 `package.url`(默认:模拟) |
 | `--download-speed <MB/s>` | 模拟下载的速度,或真实下载的限速(默认 64) |
 | `--simulated-size <MB>` | 模拟下载假装的大小(默认 2150) |
@@ -993,7 +1007,7 @@ $ curl -s http://127.0.0.1:29084/scanpro/v1/status
 | `--port-switch` / `--restart-port <n>` | 重启后换到下一个端口 / 换到指定端口 |
 | `--fail <spec>` | 强制失败:`[download.\|install.]<phase>:<E_CODE>[@percent]`,phase 为 `downloading` \| `verifying` \| `installing` \| `restarting` —— 如 `downloading:E_DOWNLOAD_FAILED@30`、`install.verifying:E_VERIFY_FAILED`、`installing:E_USER_CANCELLED` |
 | `--fail-once <spec>` | 同上,只生效一次,重试即成功 |
-| `--stall <spec>` | 冻结进度**和 `updatedAt`**:`[download.\|install.]<phase>[:<s>]`;不带秒数时一直卡住,直到通过 `/_sim` 或面板解除。有进度的阶段卡在 30 % |
+| `--stall <spec>` | 冻结进度**和 `updatedAt`**:`[download.\|install.]<phase>[:<s>]`;不带秒数时一直卡住,直到通过 `/_sim` 或面板解除。有进度的阶段卡在 30 %。在 `downloading` 上**带秒数**的卡住同时扮演一次断网:开始时发 `app.update_download_paused`,解除时发 `app.update_download_resumed` |
 | `--bad-signature` | Authenticode 校验失败 → 安装的 `verifying` 阶段报 `E_VERIFY_FAILED` |
 | `--version-mismatch` | 安装器"成功",但新服务仍报告旧版本 → `E_INSTALL_FAILED` |
 | `--ota-unsupported` | 所有 `POST /update` → `E_UPDATE_UNSUPPORTED` |
@@ -1015,7 +1029,7 @@ curl -s -X POST $B/_sim -d '{"stall":null}'                      # 解除卡住
 curl -s -X POST $B/_sim/reset                                    # 无更新、无包、回到配置的版本
 ```
 
-请求体的键与开关相同(`downloadMode`、`downloadBytesPerSec`、`fail`、`failOnce`、`stall`、`portSwitch`、
+请求体的键与开关相同(`contract`、`downloadMode`、`downloadBytesPerSec`、`fail`、`failOnce`、`stall`、`portSwitch`、
 `restartPort`、`restartDelayMs`、`signatureInvalid`、`versionMismatch`、`unsupported`、`noUpdateRoute`、
 `inactiveSession`、`scanPro: { installed, running }` 等)。未知的键返回 `400`,而不是悄悄忽略。
 `inactiveSession` 打开时该路由仍可用,以便再把它关掉。
@@ -1032,9 +1046,14 @@ curl -s -X POST $B/_sim/reset                                    # 无更新、�
 - **Authenticode 校验是一个开关**(`--bad-signature`),并不真正校验签名。
 - **`restarting` 会先保持可见** 2.5 s 再关闭服务,让 2 s 一次的轮询能看到它。真实服务可能从未报告这个阶段就
   停掉了 —— Scan tab 两种情况都要能处理。
-- **中断的下载默认会继续**(由 `--interrupted-download` 选择)。
-- **`app.exited { reason: "update" }`** 在*服务*因替换而停止时发送;安装期间 ScanPro 本身不会在运行
-  (那是 `E_SCAN_ALREADY_RUNNING`)。
+- **中断的下载默认会继续**(由 `--interrupted-download` 选择)。继续的下载仍是同一步:不会再发一次
+  `app.update_download_started`,也不会为这次重启发 `_paused` / `_resumed`,因为模拟的进程是被杀掉的,而不是
+  正常停止。
+- **Reset OTA state**(`/_sim/reset`、`--ota-reset`)会丢弃正在进行的步骤,不发它的 `_completed` 事件。
+  真实服务没有这个操作。
+- **断网是一次带时长的卡住。** `app.update_download_paused` / `_resumed` 是围绕 `--stall downloading:<s>` 发送的,
+  真实下载断开连接时不会发(那会以 `E_DOWNLOAD_FAILED` 失败)。不带秒数的卡住是下载挂住了,两个事件都不发。
+- **`--ota-contract 1.1`** 扮演旧版服务;真实环境里是哪个版本,取决于装的是哪个构建。
 - **`http://` 包地址**按契约拒绝,除非加 `--allow-http-package`。
 - **开关与 `/_sim`** 只存在于本模拟器。
 
@@ -1046,8 +1065,29 @@ curl -s -X POST $B/_sim/reset                                    # 无更新、�
 |---|---|---|
 | `scanner.connected` | 每次应用被带着病例拉起时 —— 拉起那一刻打时间戳,换取 token 之后发送 | `{ connection, firmwareVersion }` |
 | `local_server.port_unavailable` | 端口区间被占满,本机服务未能启动(见[上文](#端口区间被占满时)) | `{ portRangeStart, portRangeEnd, attempted, lastErrorCode }` |
-| `app.exited` | 模拟的 [OTA](#ota更新) 安装中,服务停止以便被替换 | `{ reason: "update", uptimeSec }` |
-| `app.updated` | 模拟安装结束:成功时在新服务首次启动时发送,失败时在安装步骤失败时发送 | `{ fromVersion, toVersion, durationMs, result, errorCode?, trigger: "sprintray" }` |
+| `app.update_download_started` | 模拟的 [OTA](#ota更新) 下载被接受并开始,包括失败后的重新下载。包已在磁盘上时不发 | `{ toVersion, fromVersion? }` |
+| `app.update_download_paused` | 下载过程中一次带时长的卡住开始(断网) | `{ toVersion, reason: "network_lost" }` |
+| `app.update_download_resumed` | 该卡住解除 | `{ toVersion }` |
+| `app.update_download_completed` | 下载步骤结束:包已通过校验,或这一步失败 | `{ toVersion, result, errorCode?, durationMs, downloadedBytes?, httpStatus? }` |
+| `app.update_install_started` | 安装被接受并开始 | `{ toVersion, fromVersion? }` |
+| `app.update_install_completed` | 安装步骤结束:成功时在新服务首次启动时发送;安装步骤失败,或新服务发现安装没有生效时为失败 | `{ toVersion, result, errorCode?, durationMs }` |
+
+这六个 `app.update_*` 事件来自 OTA 契约(§4.6)。它们由本机服务在无人登录的情况下发送,所以和
+`local_server.port_unavailable` 一样不带 `userId`,也不带 `scanner`。它们的 `sessionId` 是 Web 端随启动这一步的
+`POST /update` 发来的那个,原样使用,不是本应用自己的运行 id;安装后重新起来的服务从磁盘上读到它。
+使用 `--ota-contract 1.1` 时这些事件都不发送。
+
+- **每个 `_started` 之后有且只有一个 `_completed`。** 失败没有单独的事件:它就是 `result: "failed"` 的
+  `_completed` 事件,带上 `/update/status` 中 `error.code` 报告的 `errorCode`。`result` 为 `success` 或 `failed`。
+- **`severity`**:失败的 `_completed` 为 `error`,`_paused` 为 `warning`,其余为 `info`。
+- **`eventData` 只包含契约表格中的字段**:没有 `target`(事件名已说明更新的是什么),没有包地址、文件路径和
+  错误文本。没有值的可选字段直接省略,不发 `null`:读不到已安装版本时没有 `fromVersion`。
+- **`toVersion`** 即 `package.version`。**`durationMs`** 从这一步的 `_started` 算起:下载包含其中的暂停时间,
+  安装则跨越重启,算到新服务判定结果的那一刻。
+- **`downloadedBytes`** 在成功时发送,值为包的大小(模拟下载时为假装的大小)。**`httpStatus`** 在真实下载被
+  包服务器以错误状态码回应时发送。
+- 本模拟器不发送:`exitCode`(没有安装器在运行),以及 `network_lost` 以外的 `reason`
+  (契约中还有 `service_stopped`、`os_sleep` 和 `os_shutdown`)。
 
 **不需要任何额外配置。** 遥测接口就是**同一个 API 网关上的一个路径**,和换取 token、上传走同一把
 **`SCANPRO_API_KEY`**,所以地址直接由本应用已经指向的那个 origin 推导出来:
