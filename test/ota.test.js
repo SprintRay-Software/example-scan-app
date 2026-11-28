@@ -139,6 +139,7 @@ const EVENT_FIELDS = {
 };
 const INT_FIELDS = ['durationMs', 'downloadedBytes', 'httpStatus', 'exitCode'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$/;
 
 function assertContractEvent({ name, data, opts }) {
   const fields = EVENT_FIELDS[name];
@@ -157,6 +158,7 @@ function assertContractEvent({ name, data, opts }) {
   const severity = name === E.downloadPaused ? 'warning' : data.result === 'failed' ? 'error' : 'info';
   assert.equal(opts.severity, severity, `severity of ${at}`);
   assert.match(opts.sessionId, UUID, `sessionId of ${at}`);
+  assert.match(opts.occurredAt, ISO_WITH_OFFSET, `occurredAt of ${at}`);
 }
 
 // The event names in the order they were sent. Every event read this way is checked against the contract.
@@ -1012,6 +1014,7 @@ describe('step events (contract §4.6)', () => {
         eventName: E.downloadStarted,
         eventData: { toVersion: TO },
         sessionId: SESSION,
+        occurredAt: '2026-11-26T15:04:12.300+08:00',
       });
       if (r.skipped) return t.skip(r.skipped); // os.platform has no value on this OS: nothing is sent
       assert.equal(r.ok, true);
@@ -1019,6 +1022,7 @@ describe('step events (contract §4.6)', () => {
       const [event] = batches[0].events;
       assert.equal(event.eventName, E.downloadStarted);
       assert.equal(event.sessionId, SESSION);
+      assert.equal(event.occurredAt, '2026-11-26T15:04:12.300+08:00', 'the time the step reported, not the time of sending');
       assert.deepEqual(event.eventData, { toVersion: TO });
       assert.equal('userId' in event, false);
       assert.equal('sequence' in event, false);
@@ -1093,6 +1097,39 @@ describe('the contract switch (simulator only)', () => {
       assert.equal(current.status.sessionId, null);
       const res = await postRaw(srv, { action: 'install', target: 'app', package: pkg() });
       assert.equal(res.body.error.code, 'E_INVALID_ARGUMENT');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('a step started under 1.2 still sends its _completed when the switch goes to 1.1 while it runs', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ downloadBytesPerSec: 256 * 1024 }) });
+    try {
+      await post(srv, { action: 'download', target: 'app', package: pkg() });
+      assert.equal((await call(srv, 'POST', '/_sim', { contract: '1.1' })).body.sim.contract, '1.1');
+      assert.equal((await status(srv)).phase, 'downloading', 'the switch changed while the download was running');
+
+      assert.equal((await waitForPhase(srv, ['downloaded', 'failed'])).phase, 'downloaded');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted]);
+      assert.equal(events[1].data.result, 'success');
+      assert.ok(events.every((e) => e.opts.sessionId === SESSION));
+      assert.ok(Date.parse(events[0].opts.occurredAt) <= Date.parse(events[1].opts.occurredAt));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('a step accepted under 1.1 sends nothing, also when the switch goes back to 1.2 while it runs', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ contract: '1.1', downloadBytesPerSec: 256 * 1024 }) });
+    try {
+      await post(srv, { action: 'download', target: 'app', package: pkg() });
+      assert.equal((await call(srv, 'POST', '/_sim', { contract: '1.2' })).body.sim.contract, '1.2');
+      assert.equal((await status(srv)).phase, 'downloading', 'the switch changed while the download was running');
+
+      const done = await waitForPhase(srv, ['downloaded', 'failed']);
+      assert.equal(done.phase, 'downloaded');
+      assert.equal(done.sessionId, null, 'the step was saved without a sessionId');
+      assert.deepEqual(events, []);
     } finally {
       await srv.close();
     }
