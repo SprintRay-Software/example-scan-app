@@ -1,6 +1,6 @@
 // The telemetry this app sends SprintRay — `POST /telemetry/<brand>/events`, see
-// SprintRay-Telemetry-API_CN.md. Two events, from the two moments a desktop scanner app has
-// something to say before any doctor is signed in:
+// SprintRay-Telemetry-API_CN.md. Two events from the two moments a desktop scanner app has
+// something to say before any doctor is signed in, and the step events of an app update:
 //
 //   scanner.connected              every time the app is launched with a case (§6.2). A launch
 //                                  means the scanner is at the chair and about to be used, so
@@ -392,6 +392,7 @@ export function createLaunchTelemetry({ env, defaults = {}, log = () => {} } = {
  * @param {string} opts.eventName
  * @param {object} opts.eventData
  * @param {string} [opts.sessionId]    the update's session id; default: this process's
+ * @param {string} [opts.occurredAt]   when it happened, ISO-8601 with an offset; default: when the batch is built
  * @param {'info'|'warning'|'error'} [opts.severity]
  */
 export async function reportServiceEvent({
@@ -406,6 +407,7 @@ export async function reportServiceEvent({
   eventName,
   eventData,
   sessionId,
+  occurredAt,
   severity = 'info',
 }) {
   if (!telemetryPlatform()) {
@@ -421,7 +423,7 @@ export async function reportServiceEvent({
       {
         eventId: randomUUID(),
         eventName,
-        occurredAt: isoWithOffset(),
+        occurredAt: occurredAt ?? isoWithOffset(),
         sessionId: sessionId ?? SESSION_ID,
         severity,
         eventData,

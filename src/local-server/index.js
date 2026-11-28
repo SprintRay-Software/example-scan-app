@@ -41,7 +41,7 @@ export function describeEndpoints(baseUrl, { ota = false, control = false } = {}
 // are best-effort: no endpoint or key just means "skipped", logged and forgotten. `sessionId` is
 // the one the web sent with the POST /update that started the step.
 function createOtaTelemetry({ telemetry = {}, stateDir, log }) {
-  return (eventName, eventData, { severity = 'info', appVersion, sessionId } = {}) => {
+  return (eventName, eventData, { severity = 'info', appVersion, sessionId, occurredAt } = {}) => {
     (async () => {
       const identity = await loadIdentity(telemetry.stateDir ?? stateDir);
       const result = await reportServiceEvent({
@@ -52,6 +52,7 @@ function createOtaTelemetry({ telemetry = {}, stateDir, log }) {
         eventName,
         eventData,
         sessionId,
+        occurredAt,
         severity,
       });
       if (result.skipped) log(`${eventName} telemetry skipped — ${result.skipped}`);

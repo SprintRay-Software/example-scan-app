@@ -29,7 +29,8 @@
 //     with `result: "failed"`. `eventData` holds the fields of the contract's tables and no other.
 //
 // The `contract` simulator switch set to 1.1 plays a service released before `sessionId`: the field
-// is ignored, never returned, and none of those events is sent.
+// is ignored, never returned, and none of those events is sent. The switch is read when a POST is
+// accepted: a step that is already running ends under the contract it started with.
 
 import { isoWithOffset, OTA_EVENTS } from '../../telemetry.js';
 import { OtaAborted, OtaFailure, OtaRequestError } from './errors.js';
@@ -224,16 +225,21 @@ export function createOtaController({
   // ---- telemetry (§4.6) -------------------------------------------------------------------------
   // Every event of a step carries the `sessionId` of the POST that started it and the `toVersion`
   // it is about — both read from the persisted status, so the event a new service sends after the
-  // restart still has them. A pre-1.2 service (the `contract` switch) knows no `sessionId` and
-  // sends none of these events.
+  // restart still has them. A step accepted by a pre-1.2 service (the `contract` switch) was saved
+  // without a `sessionId` and sends none of these events. That saved value decides, not the switch
+  // as it stands now: a step that sent its `_started` under 1.2 still owes its `_completed` when
+  // the switch is changed while it runs.
   function emitStep(eventName, eventData = {}) {
     const st = data().status;
-    if (sim.contract === '1.1' || !st.sessionId) return;
+    if (!st.sessionId) return;
     const severity =
       eventName === OTA_EVENTS.downloadPaused ? 'warning' : eventData.result === 'failed' ? 'error' : 'info';
     emitTelemetry(eventName, { toVersion: st.toVersion, ...eventData }, {
       severity,
       sessionId: st.sessionId,
+      // Stamped here, when it happens — the sender still has the identity and the OS version to
+      // read before the batch goes out (§4.6: `occurredAt` is when the result was decided).
+      occurredAt: isoWithOffset(),
       // The batch's app.version is the version of the service that sends it: what an update left
       // installed, else the version this step started from.
       appVersion: data().installed.app ?? st.fromVersion ?? undefined,
