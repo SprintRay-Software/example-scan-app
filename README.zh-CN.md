@@ -1007,7 +1007,7 @@ $ curl -s http://127.0.0.1:29084/scanpro/v1/status
 | `--port-switch` / `--restart-port <n>` | 重启后换到下一个端口 / 换到指定端口 |
 | `--fail <spec>` | 强制失败:`[download.\|install.]<phase>:<E_CODE>[@percent]`,phase 为 `downloading` \| `verifying` \| `installing` \| `restarting` —— 如 `downloading:E_DOWNLOAD_FAILED@30`、`install.verifying:E_VERIFY_FAILED`、`installing:E_USER_CANCELLED` |
 | `--fail-once <spec>` | 同上,只生效一次,重试即成功 |
-| `--stall <spec>` | 冻结进度**和 `updatedAt`**:`[download.\|install.]<phase>[:<s>]`;不带秒数时一直卡住,直到通过 `/_sim` 或面板解除。有进度的阶段卡在 30 %。在 `downloading` 上**带秒数**的卡住同时扮演一次断网:开始时发 `app.update_download_paused`,解除时发 `app.update_download_resumed` |
+| `--stall <spec>` | 冻结进度**和 `updatedAt`**:`[download.\|install.]<phase>[:<s>]`;不带秒数时一直卡住,直到通过 `/_sim` 或面板解除。有进度的阶段卡在 30 %。在 `downloading` 上**带秒数**的卡住同时扮演一次断网:开始时发 `app.update_download_paused`,解除时发 `app.update_download_resumed`。面板的 **Stall progress** 列表不带秒数,所以在桌面应用里要触发这两个事件,需使用本参数、`SCANPRO_OTA_STALL=downloading:<s>` 或 `/_sim` |
 | `--bad-signature` | Authenticode 校验失败 → 安装的 `verifying` 阶段报 `E_VERIFY_FAILED` |
 | `--version-mismatch` | 安装器"成功",但新服务仍报告旧版本 → `E_INSTALL_FAILED` |
 | `--ota-unsupported` | 所有 `POST /update` → `E_UPDATE_UNSUPPORTED` |
@@ -1048,12 +1048,15 @@ curl -s -X POST $B/_sim/reset                                    # 无更新、�
   停掉了 —— Scan tab 两种情况都要能处理。
 - **中断的下载默认会继续**(由 `--interrupted-download` 选择)。继续的下载仍是同一步:不会再发一次
   `app.update_download_started`,也不会为这次重启发 `_paused` / `_resumed`,因为模拟的进程是被杀掉的,而不是
-  正常停止。
+  正常停止。进程被杀掉时仍未结束的带时长卡住,会在重新起来的服务里从头再来一次,所以这次下载会在唯一的
+  `_resumed` 之前第二次上报 `_paused`。
 - **Reset OTA state**(`/_sim/reset`、`--ota-reset`)会丢弃正在进行的步骤,不发它的 `_completed` 事件。
   真实服务没有这个操作。
 - **断网是一次带时长的卡住。** `app.update_download_paused` / `_resumed` 是围绕 `--stall downloading:<s>` 发送的,
   真实下载断开连接时不会发(那会以 `E_DOWNLOAD_FAILED` 失败)。不带秒数的卡住是下载挂住了,两个事件都不发。
 - **`--ota-contract 1.1`** 扮演旧版服务;真实环境里是哪个版本,取决于装的是哪个构建。
+  在某一步进行中切换(面板、`/_sim`)时,开关从下一次 `POST /update` 起生效:正在进行的那一步按它开始时的
+  版本结束,事件也是如此。
 - **`http://` 包地址**按契约拒绝,除非加 `--allow-http-package`。
 - **开关与 `/_sim`** 只存在于本模拟器。
 
@@ -1075,11 +1078,16 @@ curl -s -X POST $B/_sim/reset                                    # 无更新、�
 这六个 `app.update_*` 事件来自 OTA 契约(§4.6)。它们由本机服务在无人登录的情况下发送,所以和
 `local_server.port_unavailable` 一样不带 `userId`,也不带 `scanner`。它们的 `sessionId` 是 Web 端随启动这一步的
 `POST /update` 发来的那个,原样使用,不是本应用自己的运行 id;安装后重新起来的服务从磁盘上读到它。
-使用 `--ota-contract 1.1` 时这些事件都不发送。
+在 `--ota-contract 1.1` 下被接受的步骤不发送这些事件。
+
+批次里的 `app.name` 是本示例自己注册的名称(`SprintRayScanApp`),和它发送的其他事件一样;契约中的 `ScanPro`
+是真实 ScanPro 服务上报时使用的名称。`app.version` 是发送该批次的服务的版本。
 
 - **每个 `_started` 之后有且只有一个 `_completed`。** 失败没有单独的事件:它就是 `result: "failed"` 的
   `_completed` 事件,带上 `/update/status` 中 `error.code` 报告的 `errorCode`。`result` 为 `success` 或 `failed`。
 - **`severity`**:失败的 `_completed` 为 `error`,`_paused` 为 `warning`,其余为 `info`。
+- **`occurredAt`** 是这一步上报事件的时刻,而不是批次发出的时刻:对 `app.update_install_completed` 来说,
+  就是新服务判定结果的那一刻。
 - **`eventData` 只包含契约表格中的字段**:没有 `target`(事件名已说明更新的是什么),没有包地址、文件路径和
   错误文本。没有值的可选字段直接省略,不发 `null`:读不到已安装版本时没有 `fromVersion`。
 - **`toVersion`** 即 `package.version`。**`durationMs`** 从这一步的 `_started` 算起:下载包含其中的暂停时间,
