@@ -12,8 +12,10 @@
 //                                  never starts and the web app's probe finds nothing. To the
 //                                  doctor that looks like "clicking Scan does nothing" — see
 //                                  ScanPro_Local_HTTP_Server.md §4 and the spec's §6.2.
-//   app.exited / app.updated       the simulated app OTA install (ScanPro_OTA_API.md §4.6), sent
-//                                  by the local service through reportServiceEvent below.
+//   app.update_download_* /        the steps of a simulated app update (ScanPro_OTA_API.md §4.6),
+//   app.update_install_*           sent by the local service through reportServiceEvent below. They
+//                                  carry the `sessionId` of the POST /update that started the
+//                                  step, so one update can be followed from download to install.
 //
 // Rules this file follows from the telemetry spec:
 //   - `app.name` is this integration's registered application name, whichever part of the app
@@ -40,6 +42,17 @@ const TELEMETRY_TIMEOUT_MS = 10_000;
 export const APP_NAME = 'SprintRayScanApp';
 export const PORT_UNAVAILABLE_EVENT = 'local_server.port_unavailable';
 export const SCANNER_CONNECTED_EVENT = 'scanner.connected';
+// The six step events of an app update (ScanPro_OTA_API.md §4.6). A failure has no event of its
+// own: it is the step's `_completed` event with `result: "failed"` and an `errorCode`. What each
+// one carries in `eventData` is built in src/local-server/ota/controller.js.
+export const OTA_EVENTS = Object.freeze({
+  downloadStarted: 'app.update_download_started',
+  downloadPaused: 'app.update_download_paused',
+  downloadResumed: 'app.update_download_resumed',
+  downloadCompleted: 'app.update_download_completed',
+  installStarted: 'app.update_install_started',
+  installCompleted: 'app.update_install_completed',
+});
 
 // What this example reports about the scanner it stands in for. A real app reads all four off
 // the hardware it just enumerated; these only exist so the event has the right shape without
@@ -356,10 +369,14 @@ export function createLaunchTelemetry({ env, defaults = {}, log = () => {} } = {
 }
 
 /**
- * Report one event from the resident service itself — the OTA install events of
- * ScanPro_OTA_API.md §4.6 (`app.exited { reason: "update" }`, `app.updated`). Like
- * local_server.port_unavailable these come from a machine-level service with nobody signed in,
- * so there is no `userId`, and they are not `scanner.*` events, so there is no `scanner`.
+ * Report one event from the resident service itself — the `app.update_*` step events of
+ * ScanPro_OTA_API.md §4.6. Like local_server.port_unavailable these come from a machine-level
+ * service with nobody signed in, so there is no `userId`, and they are not `scanner.*` events,
+ * so there is no `scanner`.
+ *
+ * An update event belongs to the update, not to this run of the service: its `sessionId` is the
+ * one the web sent with POST /update, which is still the same after the service was replaced.
+ * Without one the event falls back to this process's own session id.
  *
  * Never throws; with no endpoint or key it answers `{ skipped }` and sends nothing.
  *
@@ -374,6 +391,7 @@ export function createLaunchTelemetry({ env, defaults = {}, log = () => {} } = {
  * @param {string} [opts.channel]
  * @param {string} opts.eventName
  * @param {object} opts.eventData
+ * @param {string} [opts.sessionId]    the update's session id; default: this process's
  * @param {'info'|'warning'|'error'} [opts.severity]
  */
 export async function reportServiceEvent({
@@ -387,6 +405,7 @@ export async function reportServiceEvent({
   channel,
   eventName,
   eventData,
+  sessionId,
   severity = 'info',
 }) {
   if (!telemetryPlatform()) {
@@ -403,7 +422,7 @@ export async function reportServiceEvent({
         eventId: randomUUID(),
         eventName,
         occurredAt: isoWithOffset(),
-        sessionId: SESSION_ID,
+        sessionId: sessionId ?? SESSION_ID,
         severity,
         eventData,
       },

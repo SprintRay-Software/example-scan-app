@@ -170,6 +170,7 @@ export function loadOtaSimEnv(env = process.env) {
     return str(k) !== '' && Number.isFinite(n) ? n : null;
   };
 
+  if (str('SCANPRO_OTA_CONTRACT')) patch.contract = str('SCANPRO_OTA_CONTRACT');
   if (str('SCANPRO_OTA_DOWNLOAD')) patch.downloadMode = str('SCANPRO_OTA_DOWNLOAD');
   if (num('SCANPRO_OTA_DOWNLOAD_SPEED_MBPS') !== null) patch.downloadBytesPerSec = num('SCANPRO_OTA_DOWNLOAD_SPEED_MBPS') * 1024 * 1024;
   if (num('SCANPRO_OTA_SIMULATED_SIZE_MB') !== null) patch.simulatedSizeBytes = num('SCANPRO_OTA_SIMULATED_SIZE_MB') * 1024 * 1024;

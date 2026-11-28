@@ -78,7 +78,7 @@ export async function realDownload({ url, dest, signal, bytesPerSec = 0, checkpo
     throw new OtaFailure('E_DOWNLOAD_FAILED', `could not reach ${url}: ${err.cause?.code ?? err.message}`);
   }
   if (!res.ok || !res.body) {
-    throw new OtaFailure('E_DOWNLOAD_FAILED', `package download answered HTTP ${res.status}`);
+    throw new OtaFailure('E_DOWNLOAD_FAILED', `package download answered HTTP ${res.status}`, { httpStatus: res.status });
   }
 
   const total = Number.parseInt(res.headers.get('content-length') ?? '', 10) || null;

@@ -15,10 +15,17 @@ export class OtaRequestError extends Error {
 }
 
 export class OtaFailure extends Error {
-  constructor(code, message) {
+  /**
+   * @param {string} code
+   * @param {string} message
+   * @param {{ httpStatus?: number }} [detail]  the HTTP status the package server answered with,
+   *   when that is what failed the download — reported in the step's telemetry event (§4.6)
+   */
+  constructor(code, message, { httpStatus } = {}) {
     super(message);
     this.name = 'OtaFailure';
     this.code = code;
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
   }
 }
 
