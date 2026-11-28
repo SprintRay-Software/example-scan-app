@@ -417,9 +417,13 @@
             <div class="progress-track"><div id="ota-bar" class="progress-bar"></div></div>
             <div id="ota-error" class="ota-error" hidden></div>
             <div id="ota-meta" class="hint"></div>
+            <div id="ota-session" class="hint"></div>
           </div>
 
           <div class="ota-grid">
+            <label class="field"><span>Contract</span>
+              <select id="ota-contract"><option value="1.2">1.2 (sessionId)</option><option value="1.1">1.1 (older service)</option></select>
+            </label>
             <label class="field"><span>Download</span>
               <select id="ota-download-mode"><option value="simulated">simulated (no network)</option><option value="real">real (package.url)</option></select>
             </label>

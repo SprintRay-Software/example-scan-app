@@ -646,9 +646,13 @@ function renderOta(snap) {
     (st.percent !== null && st.percent !== undefined ? ` · ${st.percent}%` : '') +
     (pkg ? ` · package ${pkg.package.version} on disk` : '') +
     (st.updatedAt ? ` · updated ${st.updatedAt.slice(11, 19)}` : '');
+  // The id the web sent with the POST /update that started this step; null until an update ran.
+  // Under contract 1.1 the status has no such field, and the line stays empty.
+  $('ota-session').textContent = 'sessionId' in st ? `sessionId ${st.sessionId ?? 'null'}` : '';
 
   const sim = snap.sim;
   if (!sim) return;
+  if (!otaEditing('ota-contract')) $('ota-contract').value = sim.contract;
   if (!otaEditing('ota-download-mode')) $('ota-download-mode').value = sim.downloadMode;
   if (!otaEditing('ota-speed')) $('ota-speed').value = String(+(sim.downloadBytesPerSec / 1048576).toFixed(2));
   if (!otaEditing('ota-restart-delay')) $('ota-restart-delay').value = String(sim.restartDelayMs / 1000);
@@ -674,6 +678,7 @@ async function patchOta(patch) {
 }
 
 function wireOtaPanel() {
+  $('ota-contract').addEventListener('change', (e) => patchOta({ contract: e.target.value }));
   $('ota-download-mode').addEventListener('change', (e) => patchOta({ downloadMode: e.target.value }));
   $('ota-speed').addEventListener('change', (e) => patchOta({ downloadBytesPerSec: Number(e.target.value) * 1048576 }));
   $('ota-restart-delay').addEventListener('change', (e) => patchOta({ restartDelayMs: Number(e.target.value) * 1000 }));
