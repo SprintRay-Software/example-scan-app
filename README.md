@@ -1106,7 +1106,7 @@ panel shows the live `/update/status` and changes the switches at runtime.
 | `--port-switch` / `--restart-port <n>` | come back from the restart on the next port up / on this port |
 | `--fail <spec>` | force a failure: `[download.\|install.]<phase>:<E_CODE>[@percent]`, phase `downloading` \| `verifying` \| `installing` \| `restarting` — e.g. `downloading:E_DOWNLOAD_FAILED@30`, `install.verifying:E_VERIFY_FAILED`, `installing:E_USER_CANCELLED` |
 | `--fail-once <spec>` | the same, only the first time, so the retry succeeds |
-| `--stall <spec>` | freeze progress **and `updatedAt`**: `[download.\|install.]<phase>[:<s>]`. Without seconds it stalls until cleared through `/_sim` or the panel. Progress phases stall at 30 %. A stall **with seconds** at `downloading` also plays a lost network: `app.update_download_paused` when it starts, `app.update_download_resumed` when it lifts |
+| `--stall <spec>` | freeze progress **and `updatedAt`**: `[download.\|install.]<phase>[:<s>]`. Without seconds it stalls until cleared through `/_sim` or the panel. Progress phases stall at 30 %. A stall **with seconds** at `downloading` also plays a lost network: `app.update_download_paused` when it starts, `app.update_download_resumed` when it lifts. The panel's **Stall progress** list has no seconds, so from the desktop app the two events need this flag, `SCANPRO_OTA_STALL=downloading:<s>` or `/_sim` |
 | `--bad-signature` | the Authenticode check fails → `E_VERIFY_FAILED` at the install's `verifying` |
 | `--version-mismatch` | the installer "succeeds" but the new service reports the old version → `E_INSTALL_FAILED` |
 | `--ota-unsupported` | every `POST /update` → `E_UPDATE_UNSUPPORTED` |
@@ -1151,12 +1151,16 @@ That is the same "close ScanOS to install" path the Scan tab has to handle.
 - **An interrupted download resumes** by default (`--interrupted-download` picks). The download
   that carries on is the same step: it sends no second `app.update_download_started`, and no
   `_paused` / `_resumed` for the restart, because the simulated process is killed, not stopped.
+  A timed stall that was still on when the process went away starts over in the service that
+  comes back, so that download reports `_paused` a second time before its one `_resumed`.
 - **Reset OTA state** (`/_sim/reset`, `--ota-reset`) drops a running step without its `_completed`
   event. A real service has no such action.
 - **A lost network is a timed stall.** `app.update_download_paused` / `_resumed` are sent around a
   `--stall downloading:<s>`, not when a real download loses its connection (that one fails with
   `E_DOWNLOAD_FAILED`). A stall without seconds is a download that hangs and sends neither.
 - **`--ota-contract 1.1`** plays an older service. A real one is whatever build is installed.
+  Changed while a step runs (the panel, `/_sim`), the switch counts from the next `POST /update`:
+  the running step ends under the version it started with, its events included.
 - **`http://` package URLs** are refused like the contract says, unless `--allow-http-package`.
 - **The switches and `/_sim`** exist only here.
 
@@ -1179,12 +1183,18 @@ The six `app.update_*` events are the OTA contract's (§4.6). They are sent by t
 with nobody signed in, so like `local_server.port_unavailable` they carry no `userId` and no
 `scanner`. Their `sessionId` is the one the web app sent with the `POST /update` that started the
 step, as it was sent, not this app's own run id; the service that comes back after the install
-reads it from disk. With `--ota-contract 1.1` none of them is sent.
+reads it from disk. A step accepted under `--ota-contract 1.1` sends none of them.
+
+The batch's `app.name` is this example's own registered name (`SprintRayScanApp`), as for every
+event it sends; the contract's `ScanPro` is the name the real ScanPro service reports under.
+`app.version` is the version of the service that sends the batch.
 
 - **Every `_started` is followed by exactly one `_completed`.** A failure has no event of its own:
   it is the `_completed` event with `result: "failed"` and the `errorCode` that
   `/update/status` reports as `error.code`. `result` is `success` or `failed`.
 - **`severity`** is `error` on a failed `_completed`, `warning` on `_paused`, `info` otherwise.
+- **`occurredAt`** is when the step reported the event, not when its batch went out: for
+  `app.update_install_completed`, the moment the new service decided the result.
 - **`eventData` holds the contract's fields and no other**: no `target` (the event name says what
   is updated), no package URL, no file path, no error text. An optional field with no value is left
   out, never sent as `null`: `fromVersion` is missing when the installed version cannot be read.
