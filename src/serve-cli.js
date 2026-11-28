@@ -54,6 +54,10 @@ export const SERVE_USAGE = `Run the ScanPro local HTTP service (loopback only):
 
   OTA (POST /update, GET /update/status — target "app" only; firmware answers E_UPDATE_UNSUPPORTED).
   Everything below is a simulator switch, NOT part of the contract:
+    --ota-contract <1.2|1.1>
+                           contract version to play (default 1.2). 1.1 is a local server released
+                           before sessionId: it ignores the field, returns none and sends no
+                           app.update_* events
     --real-download        really download package.url (default: simulated, no network)
     --download-speed <MB/s>  simulated speed, or a throttle on the real download (default 64)
     --simulated-size <MB>  size the simulated download pretends to fetch (default 2150)
@@ -111,6 +115,7 @@ function parseServeArgs(argv) {
     else if (a === '--state-dir') out.stateDir = argv[++i];
     else if (a === '--sim-control') out.simControl = true;
     else if (a === '--ota-reset') out.otaReset = true;
+    else if (a === '--ota-contract') out.sim.contract = argv[++i];
     else if (a === '--real-download') out.sim.downloadMode = 'real';
     else if (a === '--download-speed') out.sim.downloadBytesPerSec = number(a, argv[++i]) * 1024 * 1024;
     else if (a === '--simulated-size') out.sim.simulatedSizeBytes = number(a, argv[++i]) * 1024 * 1024;

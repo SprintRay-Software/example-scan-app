@@ -3,8 +3,8 @@
 // NONE of this is in the contract. A real SprintRayScanService has no such knobs; they exist so
 // DS can drive the Scan tab through every branch of ScanPro_OTA_API.md on demand — a failure code
 // at a chosen phase, a progress bar that stops moving, a service that comes back on another port,
-// an old service with no /update at all — without waiting for real networks and installers to
-// misbehave.
+// an old service with no /update at all, one released before the current contract version —
+// without waiting for real networks and installers to misbehave.
 //
 // One mutable object holds them. It outlives a simulated service restart (it belongs to the
 // simulator, not to the "process" being replaced), and it is changed from three places through the
@@ -37,6 +37,11 @@ const PRECONDITION_CODES = new Set(['E_INSUFFICIENT_DISK_SPACE']);
 
 export const DOWNLOAD_MODES = Object.freeze(['simulated', 'real']);
 
+// The version of ScanPro_OTA_API.md the service plays. 1.2 is the current one: `sessionId` is
+// required, echoed and stamped on the `app.update_*` events. 1.1 plays a local server released
+// before it: `sessionId` is an unknown field it ignores, and it sends none of those events.
+export const CONTRACTS = Object.freeze(['1.2', '1.1']);
+
 // The real ScanOS installer is ~2.1 GB; the simulated download pretends to fetch that much, at a
 // speed that keeps a demo watchable (≈ 35 s) while still crossing every percent.
 export const DEFAULT_SIMULATED_SIZE_BYTES = 2_254_857_830;
@@ -44,6 +49,7 @@ export const DEFAULT_SIMULATED_BYTES_PER_SEC = 64 * 1024 * 1024;
 
 export function defaultSim() {
   return {
+    contract: '1.2',
     downloadMode: 'simulated',
     simulatedSizeBytes: DEFAULT_SIMULATED_SIZE_BYTES,
     // Simulated: the pretend speed. Real: a throttle (0 = as fast as the network goes).
@@ -159,6 +165,9 @@ export function applySimPatch(sim, patch = {}) {
       const n = Number(value);
       if (!Number.isFinite(n) || n < 0) throw new Error(`${key} must be a non-negative number`);
       next[key] = Math.round(n);
+    } else if (key === 'contract') {
+      if (!CONTRACTS.includes(String(value))) throw new Error(`contract must be one of ${CONTRACTS.join(', ')}`);
+      next.contract = String(value);
     } else if (key === 'downloadMode') {
       if (!DOWNLOAD_MODES.includes(value)) throw new Error(`downloadMode must be one of ${DOWNLOAD_MODES.join(', ')}`);
       next.downloadMode = value;

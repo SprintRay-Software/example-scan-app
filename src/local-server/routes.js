@@ -3,8 +3,8 @@
 //
 //   GET  /scanpro/v1/status         -> { service, installed, running, version }
 //   POST /scanpro/v1/start          -> { argument: <base64 JSON> } -> { status, started }
-//   POST /scanpro/v1/update         -> { action, target, package } -> { action, target, phase, fromVersion, toVersion }
-//   GET  /scanpro/v1/update/status  -> { action, target, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }
+//   POST /scanpro/v1/update         -> { action, target, sessionId, package } -> { action, target, sessionId, phase, fromVersion, toVersion }
+//   GET  /scanpro/v1/update/status  -> { action, target, sessionId, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }
 //
 // Plus, only when explicitly enabled, the simulator's own control route — NOT part of any
 // contract, see handleSimControl below:

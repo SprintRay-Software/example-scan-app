@@ -1,7 +1,7 @@
 // The OTA state machine of the local server — ScanPro_OTA_API.md §4, Allied Star's side of it.
 //
-//   POST /scanpro/v1/update { action, target, package }   → handlePost()
-//   GET  /scanpro/v1/update/status                         → getStatus()
+//   POST /scanpro/v1/update { action, target, sessionId, package }   → handlePost()
+//   GET  /scanpro/v1/update/status                                    → getStatus()
 //
 // download   downloading ─▶ verifying ─▶ downloaded                     (failed on the way)
 // install    verifying ─▶ installing ─▶ restarting ─▶ [service replaced] ─▶ completed | failed
@@ -21,9 +21,17 @@
 //   - a refused POST leaves the last status alone; an accepted one replaces it (§4.5 "until the next POST");
 //   - one package per target, deleted after a successful install or a verify failure, kept after any
 //     other install failure so the install can be retried as is (§4.4 "包的保留");
-//   - telemetry on the install step only (§4.6).
+//   - `sessionId` is made by the web, one per update: required on every POST, kept on disk with the
+//     status and with the downloaded package, echoed by the response and by /update/status, and
+//     stamped on every telemetry event of the step it started (§4.4–§4.6);
+//   - telemetry on both steps (§4.6): `app.update_download_*` and `app.update_install_*`. Every
+//     `_started` is followed by exactly one `_completed`, and a failure is that `_completed` event
+//     with `result: "failed"`. `eventData` holds the fields of the contract's tables and no other.
+//
+// The `contract` simulator switch set to 1.1 plays a service released before `sessionId`: the field
+// is ignored, never returned, and none of those events is sent.
 
-import { isoWithOffset } from '../../telemetry.js';
+import { isoWithOffset, OTA_EVENTS } from '../../telemetry.js';
 import { OtaAborted, OtaFailure, OtaRequestError } from './errors.js';
 import { md5File, realDownload, simulatedDownload, sleep } from './download.js';
 import { failPercent, faultMatches } from './sim.js';
@@ -35,6 +43,7 @@ export const ACTIVE_PHASES = new Set(['downloading', 'verifying', 'installing', 
 const ACTIONS = ['download', 'install'];
 const TARGETS = ['app', 'firmware'];
 const MD5_RE = /^[0-9a-f]{32}$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Progress phases stall here, mid-bar, where a real stuck transfer would show — not at 0 %.
 const STALL_PERCENT = 30;
 
@@ -44,14 +53,26 @@ const STALL_PERCENT = 30;
 const invalid = (message) => new OtaRequestError(400, 'E_INVALID_ARGUMENT', message);
 
 /**
- * @returns {{ action: string, target: string, pkg: { version: string, url: string, md5: string|null } }}
+ * @param {object} body
+ * @param {object} [opts]
+ * @param {boolean} [opts.allowHttp]  accept an http:// package URL (simulator switch)
+ * @param {boolean} [opts.requireSessionId]  false plays a pre-1.2 service, which does not look at the field
+ * @returns {{ action: string, target: string, sessionId: string|null, pkg: { version: string, url: string, md5: string|null } }}
  * @throws {OtaRequestError} E_INVALID_ARGUMENT
  */
-export function validateUpdateRequest(body, { allowHttp = false } = {}) {
+export function validateUpdateRequest(body, { allowHttp = false, requireSessionId = true } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('the request body must be a JSON object');
   const { action, target } = body;
   if (!ACTIONS.includes(action)) throw invalid('`action` must be "download" or "install"');
   if (!TARGETS.includes(target)) throw invalid('`target` must be "app" or "firmware"');
+
+  let sessionId = null;
+  if (requireSessionId) {
+    if (typeof body.sessionId !== 'string' || !UUID_RE.test(body.sessionId)) {
+      throw invalid('`sessionId` is required and must be a UUID');
+    }
+    sessionId = body.sessionId;
+  }
 
   const p = body.package;
   if (!p || typeof p !== 'object' || Array.isArray(p)) throw invalid('`package` is required and must be an object');
@@ -78,6 +99,7 @@ export function validateUpdateRequest(body, { allowHttp = false } = {}) {
   return {
     action,
     target,
+    sessionId,
     // MD5 compares case-insensitively (§4.3), so it is kept lower-case from here on.
     pkg: { version: p.version, url: p.url, md5: p.md5 ? p.md5.toLowerCase() : null },
   };
@@ -110,7 +132,6 @@ export function createOtaController({
 }) {
   const abort = new AbortController();
   const signal = abort.signal;
-  const serviceStartedAt = Date.now();
   let job = null;
 
   const data = () => store.data;
@@ -164,7 +185,12 @@ export function createOtaController({
     if (!faultMatches(sim.stall, action, phase)) return;
     if (percent !== null && percent < STALL_PERCENT) return;
     const untilMs = sim.stall.untilMs ?? null;
+    // A timed stall while downloading plays a network that is lost and comes back: the download is
+    // paused, then resumed (§4.6). An open-ended stall is a download that hangs: nothing is sent,
+    // and the frozen `updatedAt` is all the Scan tab has to go by.
+    const lostNetwork = action === 'download' && phase === 'downloading' && untilMs !== null;
     log(`OTA: stalling at ${action}/${phase}${untilMs !== null ? ` for ${untilMs / 1000}s` : ' until the stall switch is cleared'}`);
+    if (lostNetwork) emitStep(OTA_EVENTS.downloadPaused, { reason: 'network_lost' });
     const started = Date.now();
     while (faultMatches(sim.stall, action, phase)) {
       if (untilMs !== null && Date.now() - started >= untilMs) {
@@ -174,6 +200,7 @@ export function createOtaController({
       await sleep(200, signal);
     }
     log(`OTA: resuming ${action}/${phase}`);
+    if (lostNetwork) emitStep(OTA_EVENTS.downloadResumed);
   }
 
   // Every progress tick passes through here: the place faults are injected and progress recorded.
@@ -195,20 +222,38 @@ export function createOtaController({
   }
 
   // ---- telemetry (§4.6) -------------------------------------------------------------------------
-  function installTelemetry(result, errorCode) {
+  // Every event of a step carries the `sessionId` of the POST that started it and the `toVersion`
+  // it is about — both read from the persisted status, so the event a new service sends after the
+  // restart still has them. A pre-1.2 service (the `contract` switch) knows no `sessionId` and
+  // sends none of these events.
+  function emitStep(eventName, eventData = {}) {
     const st = data().status;
-    const eventData = {
-      ...(st.fromVersion ? { fromVersion: st.fromVersion } : {}),
-      toVersion: st.toVersion,
-      durationMs: Math.max(0, Date.now() - (data().run?.installStartedAtMs ?? Date.now())),
-      result,
-      ...(errorCode ? { errorCode } : {}),
-      trigger: 'sprintray',
-    };
-    emitTelemetry('app.updated', eventData, {
-      severity: result === 'success' ? 'info' : 'error',
-      appVersion: effectiveScanPro().version ?? undefined,
+    if (sim.contract === '1.1' || !st.sessionId) return;
+    const severity =
+      eventName === OTA_EVENTS.downloadPaused ? 'warning' : eventData.result === 'failed' ? 'error' : 'info';
+    emitTelemetry(eventName, { toVersion: st.toVersion, ...eventData }, {
+      severity,
+      sessionId: st.sessionId,
+      // The batch's app.version is the version of the service that sends it: what an update left
+      // installed, else the version this step started from.
+      appVersion: data().installed.app ?? st.fromVersion ?? undefined,
     });
+  }
+
+  // `eventData` of the two `_started` events. Optional fields are left out when there is no value,
+  // never sent as null (§4.6).
+  const started = () => (data().status.fromVersion ? { fromVersion: data().status.fromVersion } : {});
+
+  // `eventData` of a step's `_completed` event. A failure is not an event of its own: it is this
+  // event with `result: "failed"` and the code /update/status reports. `durationMs` counts from the
+  // step's `_started`, which is the status's `startedAt` — on disk, so it spans a service restart.
+  function completed(errorCode, optional = {}) {
+    const startedAtMs = Date.parse(data().status.startedAt ?? '');
+    return {
+      ...(errorCode ? { result: 'failed', errorCode } : { result: 'success' }),
+      ...(Number.isNaN(startedAtMs) ? {} : { durationMs: Math.max(0, Date.now() - startedAtMs) }),
+      ...optional,
+    };
   }
 
   // ---- failure --------------------------------------------------------------------------------
@@ -220,7 +265,12 @@ export function createOtaController({
     if (action === 'download' || failure.code === 'E_VERIFY_FAILED') store.deletePackage(target);
     setStatus({ phase: 'failed', error: { code: failure.code, message: failure.message } });
     log(`OTA: ${action} ${target} failed — ${failure.code}: ${failure.message}`);
-    if (action === 'install') installTelemetry('failed', failure.code);
+    if (action === 'install') {
+      emitStep(OTA_EVENTS.installCompleted, completed(failure.code));
+    } else {
+      // The package server's own answer, when that is what ended the download.
+      emitStep(OTA_EVENTS.downloadCompleted, completed(failure.code, failure.httpStatus ? { httpStatus: failure.httpStatus } : {}));
+    }
   }
 
   // ---- download -------------------------------------------------------------------------------
@@ -253,6 +303,8 @@ export function createOtaController({
 
       data().packages[target] = {
         package: pkg,
+        // Kept with the package: asking for this download again answers with this id (§4.4).
+        sessionId: data().status.sessionId,
         path: dest,
         size: result.size,
         md5: result.md5,
@@ -261,6 +313,7 @@ export function createOtaController({
       };
       setStatus({ phase: 'downloaded', percent: 100 });
       log(`OTA: downloaded ${target} ${pkg.version} (${result.simulated ? 'simulated' : `${result.size} bytes, md5 ${result.md5}`})`);
+      emitStep(OTA_EVENTS.downloadCompleted, completed(null, { downloadedBytes: result.size }));
     } catch (err) {
       failStep(err, { action, target });
     }
@@ -302,11 +355,6 @@ export function createOtaController({
       setStatus({ phase: 'restarting', percent: null });
       await sleep(sim.restartingHoldMs, signal);
 
-      emitTelemetry(
-        'app.exited',
-        { reason: 'update', uptimeSec: Math.round((Date.now() - serviceStartedAt) / 1000) },
-        { appVersion: data().status.fromVersion ?? undefined }
-      );
       log(`OTA: installer finished; the service is being replaced (back in ${sim.restartDelayMs} ms${sim.restartPort ? ` on port ${sim.restartPort}` : sim.portSwitch ? ' on another port' : ''})`);
 
       if (requestRestart) {
@@ -324,13 +372,26 @@ export function createOtaController({
   // ---- public ---------------------------------------------------------------------------------
   const busy = () => job !== null || ACTIVE_PHASES.has(data().status.phase);
 
+  // The status as a caller of /update/status sees it.
+  function reportedStatus() {
+    const status = { ...data().status, error: data().status.error ? { ...data().status.error } : null };
+    // A pre-1.2 service has never heard of `sessionId`: its status has no such field.
+    if (sim.contract === '1.1') delete status.sessionId;
+    return status;
+  }
+
   /**
    * POST /scanpro/v1/update.
-   * @returns {Promise<{ action, target, phase, fromVersion, toVersion }>} the 200 body
+   * @returns {Promise<{ action, target, sessionId, phase, fromVersion, toVersion }>} the 200 body
+   *   (no `sessionId` when the `contract` switch plays a pre-1.2 service)
    * @throws {OtaRequestError}
    */
   async function handlePost(body) {
-    const { action, target, pkg } = validateUpdateRequest(body, { allowHttp: sim.allowHttpPackageUrl });
+    const withSessionId = sim.contract !== '1.1';
+    const { action, target, sessionId, pkg } = validateUpdateRequest(body, {
+      allowHttp: sim.allowHttpPackageUrl,
+      requireSessionId: withSessionId,
+    });
     const sp = effectiveScanPro(await scanPro.getStatus());
 
     // In the order of the contract's error table.
@@ -354,6 +415,15 @@ export function createOtaController({
       throw new OtaRequestError(400, 'E_ALREADY_UP_TO_DATE', `ScanPro ${sp.version} is already at or above ${pkg.version}`);
     }
     const fromVersion = sp.version;
+    // The 200 body. `id` is the request's sessionId, except for a package that is already on disk.
+    const accepted = (phase, id = sessionId) => ({
+      action,
+      target,
+      ...(withSessionId ? { sessionId: id } : {}),
+      phase,
+      fromVersion,
+      toVersion: pkg.version,
+    });
 
     if (action === 'install') {
       const rec = store.downloadedPackage(target);
@@ -371,38 +441,44 @@ export function createOtaController({
       }
 
       replaceStatus(
-        { action, target, phase: 'verifying', fromVersion, toVersion: pkg.version },
-        { action, target, package: pkg, installStartedAtMs: Date.now() }
+        { action, target, sessionId, phase: 'verifying', fromVersion, toVersion: pkg.version },
+        { action, target, package: pkg }
       );
       log(`OTA: install ${target} ${fromVersion ?? '?'} → ${pkg.version}`);
+      emitStep(OTA_EVENTS.installStarted, started());
       job = runAppInstall({ pkg }).finally(() => {
         job = null;
       });
-      return { action, target, phase: 'verifying', fromVersion, toVersion: pkg.version };
+      return accepted('verifying');
     }
 
     // download
     const rec = store.downloadedPackage(target);
     if (rec && samePackage(rec.package, pkg)) {
+      // Nothing is downloaded again, so this is still the earlier download: it answers with the
+      // sessionId saved with the package, not the request's (§4.4), and sends no event. A package
+      // saved without one (by a pre-1.2 service) takes the request's from here on.
+      const saved = withSessionId ? (rec.sessionId ??= sessionId) : null;
       replaceStatus(
-        { action, target, phase: 'downloaded', percent: 100, fromVersion, toVersion: pkg.version },
+        { action, target, sessionId: saved, phase: 'downloaded', percent: 100, fromVersion, toVersion: pkg.version },
         { action, target, package: pkg }
       );
       log(`OTA: ${target} ${pkg.version} is already downloaded and verified`);
-      return { action, target, phase: 'downloaded', fromVersion, toVersion: pkg.version };
+      return accepted('downloaded', saved);
     }
     // One package per target: a different one replaces it, and the old one goes first.
     if (rec) store.deletePackage(target);
 
     replaceStatus(
-      { action, target, phase: 'downloading', percent: 0, fromVersion, toVersion: pkg.version },
+      { action, target, sessionId, phase: 'downloading', percent: 0, fromVersion, toVersion: pkg.version },
       { action, target, package: pkg }
     );
     log(`OTA: download ${target} ${pkg.version} from ${pkg.url} (${sim.downloadMode})`);
+    emitStep(OTA_EVENTS.downloadStarted, started());
     job = runDownload({ target, pkg }).finally(() => {
       job = null;
     });
-    return { action, target, phase: 'downloading', fromVersion, toVersion: pkg.version };
+    return accepted('downloading');
   }
 
   /**
@@ -432,6 +508,7 @@ export function createOtaController({
       store.deletePackage(st.target);
       setStatus({ phase: 'failed', error: { code: 'E_DOWNLOAD_FAILED', message: 'the service stopped while the package was downloading; download it again' } });
       log('OTA: resumed an interrupted download as failed');
+      emitStep(OTA_EVENTS.downloadCompleted, completed('E_DOWNLOAD_FAILED'));
       return;
     }
 
@@ -444,7 +521,7 @@ export function createOtaController({
       setStatus({ phase: 'completed', percent: 100 });
       log(`OTA: the new service reports ${installed} — install completed`);
       // "Success: when the new version first starts" (§4.6) — that is now.
-      installTelemetry('success');
+      emitStep(OTA_EVENTS.installCompleted, completed(null));
       return;
     }
     const error =
@@ -456,20 +533,20 @@ export function createOtaController({
     if (error.code === 'E_VERIFY_FAILED') store.deletePackage('app');
     setStatus({ phase: 'failed', error });
     log(`OTA: install did not take — ${error.code}: ${error.message}`);
-    installTelemetry('failed', error.code);
+    emitStep(OTA_EVENTS.installCompleted, completed(error.code));
   }
 
   return {
     handlePost,
     resume,
     /** GET /scanpro/v1/update/status */
-    getStatus: () => ({ ...data().status, error: data().status.error ? { ...data().status.error } : null }),
+    getStatus: reportedStatus,
     /** /status as the simulator reports it: OTA-installed version and switch overrides applied. */
     decorateStatus: (base) => ({ ...base, ...effectiveScanPro(base) }),
     busy,
     /** Everything the developer skin / control route shows. */
     snapshot: () => ({
-      status: data().status,
+      status: reportedStatus(),
       packages: data().packages,
       installed: { app: data().installed.app ?? null },
       busy: busy(),

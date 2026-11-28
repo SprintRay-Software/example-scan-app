@@ -8,10 +8,11 @@
 //                                         is simulated, but the layout follows the contract)
 //
 // state.json:
-//   status     the body of GET /update/status, verbatim
-//   run        bookkeeping for the step in progress / last finished: the request's package,
-//              when the install call came in (durationMs is measured from it, across a restart)
-//   packages   { app? } — the downloaded, verified package per target
+//   status     the body of GET /update/status, verbatim — `sessionId` included, so the events a
+//              restarted service sends still carry the id of the request that started the step
+//   run        bookkeeping for the step in progress / last finished: the request's package
+//   packages   { app? } — the downloaded, verified package per target, with the `sessionId` of
+//              the download that fetched it
 //   installed  { app? } — the version an OTA install left behind; it wins over the
 //              configured ones, so after a simulated update /status reports the new version
 //
@@ -28,6 +29,7 @@ const SCHEMA = 1;
 export const IDLE_STATUS = Object.freeze({
   action: null,
   target: null,
+  sessionId: null,
   phase: 'idle',
   percent: null,
   fromVersion: null,

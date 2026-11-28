@@ -38,9 +38,10 @@ export function describeEndpoints(baseUrl, { ota = false, control = false } = {}
 }
 
 // The OTA events go out through the same sender as every other service event, and like those they
-// are best-effort: no endpoint or key just means "skipped", logged and forgotten.
+// are best-effort: no endpoint or key just means "skipped", logged and forgotten. `sessionId` is
+// the one the web sent with the POST /update that started the step.
 function createOtaTelemetry({ telemetry = {}, stateDir, log }) {
-  return (eventName, eventData, { severity = 'info', appVersion } = {}) => {
+  return (eventName, eventData, { severity = 'info', appVersion, sessionId } = {}) => {
     (async () => {
       const identity = await loadIdentity(telemetry.stateDir ?? stateDir);
       const result = await reportServiceEvent({
@@ -50,6 +51,7 @@ function createOtaTelemetry({ telemetry = {}, stateDir, log }) {
         deviceId: identity.deviceId,
         eventName,
         eventData,
+        sessionId,
         severity,
       });
       if (result.skipped) log(`${eventName} telemetry skipped — ${result.skipped}`);

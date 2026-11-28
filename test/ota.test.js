@@ -4,19 +4,23 @@
 
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, request } from 'node:http';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { loadOtaSimEnv } from '../src/config.js';
 import { applySimPatch, defaultSim, startScanProLocalServer } from '../src/local-server/index.js';
-import { reportServiceEvent } from '../src/telemetry.js';
+import { OTA_EVENTS, reportServiceEvent } from '../src/telemetry.js';
 
 // A range of its own, well clear of 29083–29183, so a running app on this machine does not interfere.
 const RANGE = { portRangeStart: 39291, portRangeEnd: 39340 };
 const FROM = '1.0.44.9';
 const TO = '1.0.45.0';
+// The web makes one sessionId per update and sends it with every POST /update of that update.
+const SESSION = '0b0e7a52-6c1f-4e0c-9a54-3f2d6f1f8a11';
+const E = OTA_EVENTS;
 
 // ---------------------------------------------------------------------------
 // The package source
@@ -117,8 +121,54 @@ async function call(srv, method, path, body, headers = {}) {
   return { status: res.status, headers: res.headers, body: res.text ? JSON.parse(res.text) : null };
 }
 
-const post = (srv, body) => call(srv, 'POST', '/update', body);
+// POST /update as the Scan tab sends it: with the update's sessionId, unless the body sets its own.
+const post = (srv, body) =>
+  call(srv, 'POST', '/update', body && typeof body === 'object' && !('sessionId' in body) ? { ...body, sessionId: SESSION } : body);
+// POST /update exactly as given — for the requests that leave sessionId out.
+const postRaw = (srv, body) => call(srv, 'POST', '/update', body);
 const status = async (srv) => (await call(srv, 'GET', '/update/status')).body;
+
+// Contract §4.6: what the eventData of each update event must and may hold, and nothing else.
+const EVENT_FIELDS = {
+  [E.downloadStarted]: { required: ['toVersion'], optional: ['fromVersion'] },
+  [E.installStarted]: { required: ['toVersion'], optional: ['fromVersion'] },
+  [E.downloadPaused]: { required: ['toVersion'], optional: ['reason'] },
+  [E.downloadResumed]: { required: ['toVersion'], optional: [] },
+  [E.downloadCompleted]: { required: ['toVersion', 'result'], optional: ['errorCode', 'durationMs', 'downloadedBytes', 'httpStatus'] },
+  [E.installCompleted]: { required: ['toVersion', 'result'], optional: ['errorCode', 'durationMs', 'exitCode'] },
+};
+const INT_FIELDS = ['durationMs', 'downloadedBytes', 'httpStatus', 'exitCode'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertContractEvent({ name, data, opts }) {
+  const fields = EVENT_FIELDS[name];
+  const at = `${name} ${JSON.stringify(data)}`;
+  assert.ok(fields, `${name} is not one of the six update events`);
+  for (const key of fields.required) assert.ok(typeof data[key] === 'string' && data[key] !== '', `${key} is required: ${at}`);
+  for (const [key, value] of Object.entries(data)) {
+    assert.ok(fields.required.includes(key) || fields.optional.includes(key), `${key} is not in the contract's table: ${at}`);
+    assert.ok(value !== null && value !== undefined, `${key} is left out when there is no value, never null: ${at}`);
+    if (INT_FIELDS.includes(key)) assert.ok(Number.isInteger(value) && value >= 0, `${key} is an integer: ${at}`);
+  }
+  if ('result' in data) {
+    assert.ok(['success', 'failed'].includes(data.result), at);
+    assert.equal('errorCode' in data, data.result === 'failed', `errorCode goes with a failure, and only with one: ${at}`);
+  }
+  const severity = name === E.downloadPaused ? 'warning' : data.result === 'failed' ? 'error' : 'info';
+  assert.equal(opts.severity, severity, `severity of ${at}`);
+  assert.match(opts.sessionId, UUID, `sessionId of ${at}`);
+}
+
+// The event names in the order they were sent. Every event read this way is checked against the contract.
+const names = (events) => {
+  events.forEach(assertContractEvent);
+  return events.map((e) => e.name);
+};
+// eventData without its duration, which no test can pin to a value.
+const timed = ({ durationMs, ...rest }) => {
+  assert.ok(Number.isInteger(durationMs) && durationMs >= 0, `durationMs ${durationMs}`);
+  return rest;
+};
 
 // Poll /update/status like the Scan tab does, riding out the restart window.
 async function waitForPhase(srv, phases, timeoutMs = 5000) {
@@ -158,21 +208,22 @@ describe('happy path', () => {
     const { srv, dir, events } = await startService();
     try {
       assert.deepEqual(await status(srv), {
-        action: null, target: null, phase: 'idle', percent: null, fromVersion: null,
+        action: null, target: null, sessionId: null, phase: 'idle', percent: null, fromVersion: null,
         toVersion: null, startedAt: null, updatedAt: null, error: null,
       });
 
       const dl = await post(srv, { action: 'download', target: 'app', package: pkg() });
-      assert.deepEqual(dl.body, { action: 'download', target: 'app', phase: 'downloading', fromVersion: FROM, toVersion: TO });
+      assert.deepEqual(dl.body, { action: 'download', target: 'app', sessionId: SESSION, phase: 'downloading', fromVersion: FROM, toVersion: TO });
 
       const done = await waitForPhase(srv, ['downloaded', 'failed']);
       assert.equal(done.phase, 'downloaded');
       assert.equal(done.percent, 100);
+      assert.equal(done.sessionId, SESSION);
       assert.match(done.startedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
       assert.equal(packageFiles(dir).length, 1);
 
       const inst = await post(srv, { action: 'install', target: 'app', package: pkg() });
-      assert.deepEqual(inst.body, { action: 'install', target: 'app', phase: 'verifying', fromVersion: FROM, toVersion: TO });
+      assert.deepEqual(inst.body, { action: 'install', target: 'app', sessionId: SESSION, phase: 'verifying', fromVersion: FROM, toVersion: TO });
 
       await waitForPhase(srv, 'restarting');
       const completed = await waitForPhase(srv, ['completed', 'failed']);
@@ -180,22 +231,28 @@ describe('happy path', () => {
       assert.equal(completed.percent, 100);
       assert.equal(completed.fromVersion, FROM);
       assert.equal(completed.toVersion, TO);
+      assert.equal(completed.sessionId, SESSION);
 
       const st = await call(srv, 'GET', '/status');
       assert.equal(st.body.version, TO);
       assert.equal(packageFiles(dir).length, 0, 'a successful install deletes the package');
 
-      const names = events.map((e) => e.name);
-      assert.deepEqual(names, ['app.exited', 'app.updated']);
-      assert.equal(events[0].data.reason, 'update');
-      assert.equal(typeof events[0].data.uptimeSec, 'number');
-      const updated = events[1].data;
-      assert.equal(updated.result, 'success');
-      assert.equal(updated.trigger, 'sprintray');
-      assert.equal(updated.fromVersion, FROM);
-      assert.equal(updated.toVersion, TO);
-      assert.ok(updated.durationMs >= 150, 'durationMs spans the restart');
-      assert.equal(updated.errorCode, undefined);
+      // One update, four step events, all under the sessionId the web sent (§4.6). The last one is
+      // sent by the new service after the restart, from the sessionId it found on disk.
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted, E.installStarted, E.installCompleted]);
+      for (const e of events) {
+        assert.equal(e.opts.sessionId, SESSION, e.name);
+        assert.equal('target' in e.data, false, `${e.name}: eventData carries no target`);
+      }
+      assert.deepEqual(events[0].data, { toVersion: TO, fromVersion: FROM });
+      assert.deepEqual(timed(events[1].data), { toVersion: TO, result: 'success', downloadedBytes: PACKAGE.length });
+      assert.deepEqual(events[2].data, { toVersion: TO, fromVersion: FROM });
+      assert.deepEqual(timed(events[3].data), { toVersion: TO, result: 'success' });
+      assert.ok(events[3].data.durationMs >= 150, 'the install duration spans the restart');
+      assert.deepEqual(events.map((e) => e.opts.severity), ['info', 'info', 'info', 'info']);
+      // app.version of each batch is the version of the service that sends it: the new one only
+      // for the event the restarted service sends.
+      assert.deepEqual(events.map((e) => e.opts.appVersion), [FROM, FROM, FROM, TO]);
     } finally {
       await srv.close();
     }
@@ -436,9 +493,12 @@ describe('persistence and the service being replaced', () => {
       const st = await status(second.srv);
       assert.equal(st.phase, 'failed');
       assert.equal(st.error.code, 'E_INSTALL_FAILED');
+      assert.equal(st.sessionId, SESSION);
       assert.equal(packageFiles(first.dir).length, 1);
-      assert.equal(second.events.at(-1).name, 'app.updated');
-      assert.equal(second.events.at(-1).data.result, 'failed');
+      // The new service reports the failed install under the sessionId it found on disk.
+      assert.deepEqual(names(second.events), [E.installCompleted]);
+      assert.deepEqual(timed(second.events[0].data), { toVersion: TO, result: 'failed', errorCode: 'E_INSTALL_FAILED' });
+      assert.equal(second.events[0].opts.sessionId, SESSION);
     } finally {
       await second.srv.close();
     }
@@ -456,6 +516,9 @@ describe('persistence and the service being replaced', () => {
       assert.equal(st.phase, 'failed');
       assert.equal(st.error.code, 'E_DOWNLOAD_FAILED');
       assert.equal(packageFiles(first.dir).length, 0);
+      assert.deepEqual(names(second.events), [E.downloadCompleted]);
+      assert.deepEqual(timed(second.events[0].data), { toVersion: TO, result: 'failed', errorCode: 'E_DOWNLOAD_FAILED' });
+      assert.equal(second.events[0].opts.sessionId, SESSION);
     } finally {
       await second.srv.close();
     }
@@ -660,7 +723,7 @@ describe('fault injection (simulator only)', () => {
   });
 
   test('a stall freezes progress and updatedAt until it is cleared', async () => {
-    const { srv } = await startService({ sim: fastSim({ downloadBytesPerSec: 512 * 1024, stall: 'downloading' }) });
+    const { srv, events } = await startService({ sim: fastSim({ downloadBytesPerSec: 512 * 1024, stall: 'downloading' }) });
     try {
       await post(srv, { action: 'download', target: 'app', package: pkg() });
       await new Promise((r) => setTimeout(r, 400));
@@ -675,6 +738,8 @@ describe('fault injection (simulator only)', () => {
       assert.equal(cleared.status, 200);
       assert.equal(cleared.body.sim.stall, null);
       assert.equal((await waitForPhase(srv, ['downloaded', 'failed'])).phase, 'downloaded');
+      // An open-ended stall is a download that hangs, not a lost network: no pause is reported.
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted]);
     } finally {
       await srv.close();
     }
@@ -730,6 +795,310 @@ describe('fault injection (simulator only)', () => {
   });
 });
 
+// Contract v1.2: the web makes a sessionId per update and sends it with every POST /update. The
+// service keeps it with the status and the package, returns it, and stamps it on the step events.
+describe('sessionId (contract v1.2)', () => {
+  const OTHER = '7d1c2f6e-0a3b-4c5d-8e9f-a1b2c3d4e5f6';
+
+  test('sessionId is required: missing or not a uuid is E_INVALID_ARGUMENT', async () => {
+    const { srv, events } = await startService();
+    try {
+      const base = { action: 'download', target: 'app', package: pkg() };
+      const bad = [
+        base,
+        { ...base, sessionId: null },
+        { ...base, sessionId: '' },
+        { ...base, sessionId: 42 },
+        { ...base, sessionId: 'abc' },
+        { ...base, sessionId: SESSION.replaceAll('-', '') },
+        { ...base, sessionId: `${SESSION}0` },
+        { ...base, action: 'install' },
+        { ...base, action: 'install', sessionId: 'not-a-uuid' },
+      ];
+      for (const body of bad) {
+        const res = await postRaw(srv, body);
+        assert.equal(res.status, 400, JSON.stringify(body));
+        assert.equal(res.body.error.code, 'E_INVALID_ARGUMENT', JSON.stringify(body));
+        assert.match(res.body.error.message, /sessionId/);
+      }
+      // Refused requests start nothing: the status is still the idle one, with a null sessionId.
+      const st = await status(srv);
+      assert.equal(st.phase, 'idle');
+      assert.equal(st.sessionId, null);
+      assert.deepEqual(events, []);
+
+      // Any uuid is taken as it was sent.
+      const upper = randomUUID().toUpperCase();
+      const ok = await postRaw(srv, { ...base, sessionId: upper });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.body.sessionId, upper);
+      assert.equal((await status(srv)).sessionId, upper);
+      await waitForPhase(srv, ['downloaded', 'failed']);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('sessionId is saved with the package: it survives a restart, and the same download answers with the saved one', async () => {
+    const first = await startService();
+    assert.equal((await download(first.srv)).sessionId, SESSION);
+    await first.srv.close();
+
+    const second = await startService({ stateDir: first.dir });
+    try {
+      assert.equal((await status(second.srv)).sessionId, SESSION, 'read from disk by the new service');
+
+      // The package is already on disk: nothing is downloaded, so it is still the first download.
+      const again = await post(second.srv, { action: 'download', target: 'app', package: pkg(), sessionId: OTHER });
+      assert.equal(again.status, 200);
+      assert.equal(again.body.phase, 'downloaded');
+      assert.equal(again.body.sessionId, SESSION, 'the saved sessionId, not the request\'s');
+      assert.equal((await status(second.srv)).sessionId, SESSION);
+      assert.deepEqual(second.events, [], 'no download happened, so no event');
+
+      // The install is its own request: its events carry the sessionId it was sent with.
+      const inst = await post(second.srv, { action: 'install', target: 'app', package: pkg() });
+      assert.equal(inst.body.sessionId, SESSION);
+      const done = await waitForPhase(second.srv, ['completed', 'failed']);
+      assert.equal(done.phase, 'completed');
+      assert.equal(done.sessionId, SESSION);
+      assert.deepEqual(names(second.events), [E.installStarted, E.installCompleted]);
+      assert.ok(second.events.every((e) => e.opts.sessionId === SESSION));
+    } finally {
+      await second.srv.close();
+    }
+  });
+
+  test('a retry of a failed download keeps the sessionId the web sends again; another package brings its own', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ failOnce: 'downloading:E_DOWNLOAD_FAILED@50', downloadBytesPerSec: 1024 * 1024 }) });
+    try {
+      const failed = await download(srv);
+      assert.equal(failed.phase, 'failed');
+      assert.equal(failed.sessionId, SESSION, 'a failed step keeps its sessionId in the status');
+
+      assert.equal((await download(srv)).phase, 'downloaded');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted, E.downloadStarted, E.downloadCompleted]);
+      assert.ok(events.every((e) => e.opts.sessionId === SESSION));
+
+      // A different package replaces the downloaded one and is a new update.
+      const next = pkg({ version: '1.0.46.0', url: `${pkgBase}/ScanOS_1.0.46.0.exe` });
+      const res = await post(srv, { action: 'download', target: 'app', package: next, sessionId: OTHER });
+      assert.equal(res.body.sessionId, OTHER);
+      const done = await waitForPhase(srv, ['downloaded', 'failed']);
+      assert.equal(done.sessionId, OTHER);
+      assert.equal(events.at(-1).opts.sessionId, OTHER);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+describe('step events (contract §4.6)', () => {
+  test('a download failure is the _completed event with result failed and the errorCode', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ fail: 'downloading:E_DOWNLOAD_FAILED@50', downloadBytesPerSec: 1024 * 1024 }) });
+    try {
+      assert.equal((await download(srv)).phase, 'failed');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted]);
+      assert.deepEqual(timed(events[1].data), { toVersion: TO, result: 'failed', errorCode: 'E_DOWNLOAD_FAILED' });
+      assert.equal(events[1].opts.severity, 'error');
+      assert.equal(events[1].opts.sessionId, SESSION);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('a download the package server refuses reports its HTTP status', async () => {
+    const { srv, events } = await startService();
+    try {
+      const st = await download(srv, pkg({ url: `${pkgBase}/missing.exe` }));
+      assert.equal(st.error.code, 'E_DOWNLOAD_FAILED');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted]);
+      assert.deepEqual(timed(events[1].data), { toVersion: TO, result: 'failed', errorCode: 'E_DOWNLOAD_FAILED', httpStatus: 404 });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('an optional field with no value is left out: no fromVersion when the installed version cannot be read', async () => {
+    const { srv, events } = await startService({ scanPro: { version: '' } });
+    try {
+      const dl = await post(srv, { action: 'download', target: 'app', package: pkg() });
+      assert.equal(dl.body.fromVersion, null);
+      await waitForPhase(srv, ['downloaded', 'failed']);
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted]);
+      assert.deepEqual(events[0].data, { toVersion: TO });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('an install failure is the _completed event with result failed; the retry reports its own install', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ failOnce: 'installing:E_INSTALL_FAILED' }) });
+    try {
+      await download(srv);
+      await post(srv, { action: 'install', target: 'app', package: pkg() });
+      assert.equal((await waitForPhase(srv, ['failed', 'completed'])).phase, 'failed');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadCompleted, E.installStarted, E.installCompleted]);
+      assert.deepEqual(timed(events[3].data), { toVersion: TO, result: 'failed', errorCode: 'E_INSTALL_FAILED' });
+      assert.equal(events[3].opts.severity, 'error');
+
+      await post(srv, { action: 'install', target: 'app', package: pkg() });
+      assert.equal((await waitForPhase(srv, ['completed', 'failed'])).phase, 'completed');
+      assert.deepEqual(names(events).slice(4), [E.installStarted, E.installCompleted]);
+      assert.equal(events[5].data.result, 'success');
+      assert.ok(events.every((e) => e.opts.sessionId === SESSION && !('target' in e.data)));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('a timed stall while downloading is a lost network: paused when it starts, resumed when it lifts', async () => {
+    const { srv, events, sim } = await startService({ sim: fastSim({ downloadBytesPerSec: 512 * 1024, stall: 'downloading:1' }) });
+    try {
+      await post(srv, { action: 'download', target: 'app', package: pkg() });
+      await new Promise((r) => setTimeout(r, 500));
+      // The stall has begun and has not lifted yet: paused is out, resumed is not.
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadPaused]);
+      assert.deepEqual(events[1].data, { toVersion: TO, reason: 'network_lost' });
+      assert.equal(events[1].opts.severity, 'warning');
+      assert.equal((await status(srv)).phase, 'downloading', '/update/status stays downloading during a pause');
+
+      assert.equal((await waitForPhase(srv, ['downloaded', 'failed'])).phase, 'downloaded');
+      assert.deepEqual(names(events), [E.downloadStarted, E.downloadPaused, E.downloadResumed, E.downloadCompleted]);
+      assert.deepEqual(events[2].data, { toVersion: TO });
+      assert.equal(events[3].data.result, 'success');
+      assert.ok(events[3].data.durationMs >= 1000, 'the download duration includes the pause');
+      assert.ok(events.every((e) => e.opts.sessionId === SESSION));
+      assert.equal(sim.stall, null, 'a timed stall happens once');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('the v1.1 install events are gone', async () => {
+    const { srv, events } = await startService();
+    try {
+      await download(srv);
+      await post(srv, { action: 'install', target: 'app', package: pkg() });
+      assert.equal((await waitForPhase(srv, ['completed', 'failed'])).phase, 'completed');
+      const sent = events.map((e) => e.name);
+      assert.equal(sent.includes('app.exited'), false);
+      assert.equal(sent.includes('app.updated'), false);
+      assert.ok(events.every((e) => !('trigger' in e.data) && e.data.reason !== 'update'));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('the batch carries the update\'s sessionId, and neither a userId nor a scanner', async (t) => {
+    const batches = [];
+    const sink = createServer((req, res) => {
+      let text = '';
+      req.on('data', (c) => (text += c));
+      req.on('end', () => {
+        batches.push(JSON.parse(text));
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((r) => sink.listen(0, '127.0.0.1', r));
+    try {
+      const r = await reportServiceEvent({
+        url: `http://127.0.0.1:${sink.address().port}/telemetry/SprintRay/events`,
+        apiKey: 'test-key',
+        appVersion: FROM,
+        installPath: '/tmp',
+        deviceId: 'd',
+        eventName: E.downloadStarted,
+        eventData: { toVersion: TO },
+        sessionId: SESSION,
+      });
+      if (r.skipped) return t.skip(r.skipped); // os.platform has no value on this OS: nothing is sent
+      assert.equal(r.ok, true);
+      assert.equal(batches.length, 1);
+      const [event] = batches[0].events;
+      assert.equal(event.eventName, E.downloadStarted);
+      assert.equal(event.sessionId, SESSION);
+      assert.deepEqual(event.eventData, { toVersion: TO });
+      assert.equal('userId' in event, false);
+      assert.equal('sequence' in event, false);
+      assert.equal('scanner' in batches[0], false);
+    } finally {
+      sink.close();
+    }
+  });
+});
+
+describe('the contract switch (simulator only)', () => {
+  test('1.1 plays a pre-1.2 service: sessionId ignored, none returned, no app.update_* events', async () => {
+    const { srv, events } = await startService({ sim: fastSim({ contract: '1.1' }) });
+    try {
+      assert.deepEqual(await status(srv), {
+        action: null, target: null, phase: 'idle', percent: null, fromVersion: null,
+        toVersion: null, startedAt: null, updatedAt: null, error: null,
+      });
+
+      // No sessionId at all is accepted, as a web page from before v1.2 would send it …
+      const dl = await postRaw(srv, { action: 'download', target: 'app', package: pkg() });
+      assert.deepEqual(dl.body, { action: 'download', target: 'app', phase: 'downloading', fromVersion: FROM, toVersion: TO });
+      const done = await waitForPhase(srv, ['downloaded', 'failed']);
+      assert.equal(done.phase, 'downloaded');
+      assert.equal('sessionId' in done, false);
+
+      // … and so is one it does not understand, which is what the Scan tab sends today.
+      const inst = await post(srv, { action: 'install', target: 'app', package: pkg() });
+      assert.deepEqual(inst.body, { action: 'install', target: 'app', phase: 'verifying', fromVersion: FROM, toVersion: TO });
+      const completed = await waitForPhase(srv, ['completed', 'failed']);
+      assert.equal(completed.phase, 'completed');
+      assert.equal('sessionId' in completed, false);
+      assert.equal((await call(srv, 'GET', '/status')).body.version, TO);
+
+      assert.deepEqual(events, []);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('1.1 does not validate sessionId', async () => {
+    const { srv } = await startService({ sim: fastSim({ contract: '1.1' }) });
+    try {
+      const res = await postRaw(srv, { action: 'download', target: 'app', package: pkg(), sessionId: 'abc' });
+      assert.equal(res.status, 200);
+      assert.equal('sessionId' in res.body, false);
+      await waitForPhase(srv, ['downloaded', 'failed']);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test('the switch is 1.2 by default, set from the env, changed through /_sim, and validated', async () => {
+    assert.equal(defaultSim().contract, '1.2');
+    assert.deepEqual(loadOtaSimEnv({ SCANPRO_OTA_CONTRACT: '1.1' }), { contract: '1.1' });
+    assert.deepEqual(loadOtaSimEnv({}), {});
+    assert.throws(() => applySimPatch(defaultSim(), { contract: '2.0' }), /contract must be one of/);
+
+    const { srv } = await startService();
+    try {
+      assert.equal((await call(srv, 'GET', '/_sim')).body.sim.contract, '1.2');
+      assert.equal((await call(srv, 'POST', '/_sim', { contract: '1.0' })).status, 400);
+      const older = (await call(srv, 'POST', '/_sim', { contract: '1.1' })).body;
+      assert.equal(older.sim.contract, '1.1');
+      assert.equal('sessionId' in older.status, false, 'the snapshot shows the status a caller would get');
+      assert.equal((await postRaw(srv, { action: 'download', target: 'app', package: pkg() })).status, 200);
+      await waitForPhase(srv, ['downloaded', 'failed']);
+
+      // Back to 1.2: the field is required again.
+      const current = (await call(srv, 'POST', '/_sim', { contract: '1.2' })).body;
+      assert.equal(current.sim.contract, '1.2');
+      assert.equal(current.status.sessionId, null);
+      const res = await postRaw(srv, { action: 'install', target: 'app', package: pkg() });
+      assert.equal(res.body.error.code, 'E_INVALID_ARGUMENT');
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
 test('service telemetry skips quietly without an endpoint or key', async () => {
   const r = await reportServiceEvent({
     url: '',
@@ -737,8 +1106,9 @@ test('service telemetry skips quietly without an endpoint or key', async () => {
     appVersion: TO,
     installPath: '/tmp',
     deviceId: 'd',
-    eventName: 'app.updated',
-    eventData: {},
+    eventName: E.installCompleted,
+    eventData: { result: 'success' },
+    sessionId: SESSION,
   });
   assert.equal(r.ok, false);
   assert.match(r.skipped ?? '', /endpoint|os\.platform/);
