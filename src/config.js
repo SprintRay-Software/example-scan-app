@@ -181,6 +181,10 @@ export function loadOtaSimEnv(env = process.env) {
   if (str('SCANPRO_OTA_FAIL')) patch.fail = str('SCANPRO_OTA_FAIL');
   if (str('SCANPRO_OTA_STALL')) patch.stall = str('SCANPRO_OTA_STALL');
   if (str('SCANPRO_OTA_ALLOW_HTTP_PACKAGE')) patch.allowHttpPackageUrl = boolEnv(env.SCANPRO_OTA_ALLOW_HTTP_PACKAGE, false);
+  // Rescan lookup (GET /scan-sessions/{id}) — same switch object, see sim.js.
+  if (str('SCANPRO_SCAN_SESSION_ANSWER')) patch.scanSessionAnswer = str('SCANPRO_SCAN_SESSION_ANSWER');
+  if (num('SCANPRO_SCAN_SESSION_DELAY_SEC') !== null) patch.scanSessionDelayMs = num('SCANPRO_SCAN_SESSION_DELAY_SEC') * 1000;
+  if (str('SCANPRO_NO_SCAN_SESSION_ROUTE')) patch.noScanSessionRoute = boolEnv(env.SCANPRO_NO_SCAN_SESSION_ROUTE, false);
   return patch;
 }
 

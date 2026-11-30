@@ -77,6 +77,13 @@ export const SERVE_USAGE = `Run the ScanPro local HTTP service (loopback only):
     --ota-unsupported      every POST /update → E_UPDATE_UNSUPPORTED
     --no-update-route      an older local server: /update and /update/status answer 404
     --inactive-session     every route, OPTIONS too, answers 503 E_INACTIVE_SESSION
+
+  Rescan (GET /scan-sessions/{scanSessionId}). Each /start with a case.ID is recorded under the
+  state dir, so the lookup answers like ScanPro's raw data would. Simulator switches:
+    --scan-session-answer <auto|exists|missing>
+                           force the lookup's answer for any valid id (default auto)
+    --scan-session-delay <s>  hold every lookup this long (the web times out at 3 s)
+    --no-scan-session-route   an older local server: GET /scan-sessions/{id} answers 404
     --allow-http-package   accept http:// package URLs (the contract requires https://)
     --interrupted-download <resume|fail>
                            what a restarted service does with an unfinished download
@@ -132,6 +139,9 @@ function parseServeArgs(argv) {
     else if (a === '--ota-unsupported') out.sim.unsupported = true;
     else if (a === '--no-update-route') out.sim.noUpdateRoute = true;
     else if (a === '--inactive-session') out.sim.inactiveSession = true;
+    else if (a === '--scan-session-answer') out.sim.scanSessionAnswer = argv[++i];
+    else if (a === '--scan-session-delay') out.sim.scanSessionDelayMs = number(a, argv[++i]) * 1000;
+    else if (a === '--no-scan-session-route') out.sim.noScanSessionRoute = true;
     else if (a === '--allow-http-package') out.sim.allowHttpPackageUrl = true;
     else if (a === '--interrupted-download') out.sim.interruptedDownload = argv[++i];
     else if (a === '--scheme') out.scheme = argv[++i];

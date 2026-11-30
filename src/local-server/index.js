@@ -21,6 +21,7 @@ import { createOtaController } from './ota/controller.js';
 import { sleep } from './ota/download.js';
 import { applySimPatch, defaultSim, describeSim } from './ota/sim.js';
 import { openOtaStore } from './ota/store.js';
+import { openScanSessionStore } from './scan-sessions.js';
 import { DEFAULT_STATE_DIR, loadIdentity } from '../identity.js';
 import { reportPortUnavailable, reportServiceEvent } from '../telemetry.js';
 
@@ -28,10 +29,12 @@ export { API_PREFIX, SERVICE_NAME } from './routes.js';
 export { DEFAULT_PORT_RANGE_END, DEFAULT_PORT_RANGE_START } from './server.js';
 export { decodeArgument, encodeArgument, summarizeArgument } from './argument.js';
 export { defaultSim, applySimPatch, describeSim } from './ota/sim.js';
+export { openScanSessionStore } from './scan-sessions.js';
 
 /** The paths a caller can reach, for logging and for the UI. */
-export function describeEndpoints(baseUrl, { ota = false, control = false } = {}) {
+export function describeEndpoints(baseUrl, { ota = false, control = false, scanSessions = false } = {}) {
   const endpoints = [`GET ${baseUrl}${API_PREFIX}/status`, `POST ${baseUrl}${API_PREFIX}/start`];
+  if (scanSessions) endpoints.push(`GET ${baseUrl}${API_PREFIX}/scan-sessions/{scanSessionId}`);
   if (ota) endpoints.push(`POST ${baseUrl}${API_PREFIX}/update`, `GET ${baseUrl}${API_PREFIX}/update/status`);
   if (control) endpoints.push(`GET|POST ${baseUrl}${API_PREFIX}/_sim  (simulator control, not in the contract)`);
   return endpoints;
@@ -79,13 +82,22 @@ function nextPort(port, start, end) {
  *     control?: boolean (mount the /_sim control route),
  *     resetInstalledVersion?: boolean (forget an OTA-installed version — an explicit --version wins),
  *     emitTelemetry?: function (override, for tests) }
+ * @param {boolean} [opts.scanSessions]  serve GET /scan-sessions/{id} (ScanPro_Rescan_API.md) and
+ *   record each launched case.ID under the state dir (default true)
  * @param {(event: { type: 'down'|'up'|'failed', port?: number, url?: string, previousPort?: number, delayMs?: number, error?: Error }) => void} [opts.onRestart]
  * @returns {Promise<
  *   { ok: true, port: number, url: string, endpoints: string[], close: () => Promise<void>, ota: object|null } |
  *   { ok: false, reason: string, error: Error, telemetry: object }
  * >}
  */
-export async function startScanProLocalServer({ service, options = {}, log = () => {}, ota = false, onRestart = () => {} }) {
+export async function startScanProLocalServer({
+  service,
+  options = {},
+  log = () => {},
+  ota = false,
+  scanSessions: serveScanSessions = true,
+  onRestart = () => {},
+}) {
   const {
     portRangeStart = DEFAULT_PORT_RANGE_START,
     portRangeEnd = DEFAULT_PORT_RANGE_END,
@@ -147,6 +159,9 @@ export async function startScanProLocalServer({ service, options = {}, log = () 
     otaApi.makeController = makeController;
   }
 
+  // The raw-data record lives beside the OTA state: one state dir per simulated machine.
+  const scanSessions = serveScanSessions ? openScanSessionStore((ota && ota.stateDir) || stateDir || DEFAULT_STATE_DIR) : null;
+
   const requestHandler = createRequestHandler({
     service,
     allowedOrigins,
@@ -155,6 +170,7 @@ export async function startScanProLocalServer({ service, options = {}, log = () 
     getOta: () => controller,
     sim,
     control: ota && ota.control ? otaApi : null,
+    scanSessions,
   });
 
   let current;
@@ -234,7 +250,8 @@ export async function startScanProLocalServer({ service, options = {}, log = () 
       });
   };
 
-  const endpointsFor = (url) => describeEndpoints(url, { ota: Boolean(ota), control: Boolean(ota && ota.control) });
+  const endpointsFor = (url) =>
+    describeEndpoints(url, { ota: Boolean(ota), control: Boolean(ota && ota.control), scanSessions: Boolean(scanSessions) });
 
   return {
     ok: true,
@@ -248,6 +265,7 @@ export async function startScanProLocalServer({ service, options = {}, log = () 
       return current ? endpointsFor(current.url) : [];
     },
     ota: otaApi,
+    scanSessions,
     /** Resolves once a pending OTA restart (if any) has finished — for tests. */
     whenRestarted: () => restarting ?? Promise.resolve(),
     close: async () => {
