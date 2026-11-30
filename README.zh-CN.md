@@ -22,7 +22,8 @@ https://github.com/user-attachments/assets/80a45043-70d4-439b-bcf5-5d6698d452ce
 
 两个前端还都会提供 **`127.0.0.1` 上的本机 HTTP 服务** —— 除 URL scheme 之外,Web 端触达桌面扫描仪的
 第二条路径(见[本机 HTTP 服务](#本机-http-服务127001)),其中包括对其**应用更新(OTA)**接口的模拟,带有 DS
-需要处理的每一种失败的开关(见 [OTA(更新)](#ota更新))。
+需要处理的每一种失败的开关(见 [OTA(更新)](#ota更新)),以及**继续上次扫描的查询接口**(见
+[继续上次扫描(rescan)](#继续上次扫描rescan))。
 
 命令行及其核心为**零依赖**(仅 Node.js ≥ 18 内置能力);Electron 仅作为可选的 `devDependency`,只在
 运行 UI 时才需要,`electron-builder` 只在打包时才需要。
@@ -677,7 +678,7 @@ Web 端触达桌面应用的**第二条路径**。不走系统 URL scheme,而是
 ```sh
 npm run serve                  # 占用端口;/start 通过 URL scheme 拉起桌面应用
 npm run serve -- --run-flow    # /start 改为在进程内换取 token 并上传扫描文件
-npm run serve -- --help        # 全部选项:端口区间、上报的版本/状态、Host 校验开关、OTA
+npm run serve -- --help        # 全部选项:端口区间、上报的版本/状态、Host 校验开关、OTA、rescan
 ```
 
 无头模式下,`/start` 会像真实的常驻服务那样拉起应用 —— 把 payload 交给该 URL scheme 的系统处理器,
@@ -1059,6 +1060,106 @@ curl -s -X POST $B/_sim/reset                                    # 无更新、�
   版本结束,事件也是如此。
 - **`http://` 包地址**按契约拒绝,除非加 `--allow-http-package`。
 - **开关与 `/_sim`** 只存在于本模拟器。
+
+## 继续上次扫描(rescan)
+
+本机服务还实现了 `ScanPro_Rescan_API.md`(v1.1)的查询接口:Web 端拉起 ScanPro 之前,先问这台电脑上是否还有
+某个扫描会话的原始扫描数据。有的话,Web 端可以提供 **Continue last scan**,也就是用**同一个 `case.ID`** 再调一次
+普通的 `POST /start`,ScanPro 会导入它保留的数据。除此之外没有新接口,也没有新的启动参数。在 Allied Star 的构建
+支持这个接口之前,可以用它开发和测试 Start scan 的对话框及各种兜底。
+
+| 方法 | 路径 | 返回 |
+|---|---|---|
+| `GET` | `/scanpro/v1/scan-sessions/{scanSessionId}[?rawDataRetentionDays=n]` | `200 { scanSessionId, exists, updatedAt, expiresAt }` |
+
+`scanSessionId` 是打开该会话的 `/start` 中的 `case.ID`:GUID,比较时不区分大小写,按请求原样回显。
+`rawDataRetentionDays` 可选,正整数,含义与启动 payload 中的同名字段相同(默认 7)。`updatedAt` / `expiresAt`
+为带时区偏移的 ISO-8601,`exists` 为 `false` 时为 `null`。
+
+```json
+{ "scanSessionId": "04024e3b-ff28-4d6a-bdea-4c777e4cfb0d", "exists": true,
+  "updatedAt": "2026-11-27T10:00:00.000+08:00", "expiresAt": "2026-12-04T10:00:00.000+08:00" }
+```
+
+**结果从哪来。** 模拟器没有原始扫描数据,只记录这个接口要报告的信息。每一次**成功的** `POST /start` 都按 ScanPro
+被拉起时的做法处理:
+
+1. 按本次启动的 `rawDataRetentionDays`(payload 顶层字段,默认 7)清理超期的已记录会话,不区分是否扫完;
+2. 把本次的 `case.ID` 记为"刚刚写入"。
+
+记录文件是 `<state dir>/scan-sessions/sessions.json`(`npm run serve` 为 `~/.sprintray-scanpro-example/`,桌面
+应用为 user-data 目录),和磁盘上的数据一样,重启后仍在。之后的查询在 `updatedAt + rawDataRetentionDays` 尚未到来时
+返回 `exists: true`。**已超期但还没被清理的数据也返回 `false`**,因为下一次 `/start` 会在导入前先删掉它。通过
+URL scheme(`openScanPro://…`)拉起不经过本服务,不会记录;Web 端走本机服务的路径会记录。
+
+所以最基本的来回不需要任何开关:Start scan → `/start`(`case.ID = X`)→ 再次 Start scan →
+`GET /scan-sessions/X` → `exists: true` → Continue → 再次 `/start`(`case.ID = X`)。
+
+### 错误
+
+| 状态码 | `error.code` | 场景 | Web 端处理(契约 §5) |
+|---|---|---|---|
+| `200` | — | `exists: false`:从未在本机拉起、已清理、已超期或已删除 | 不弹框,新会话 |
+| `400` | `E_INVALID_ARGUMENT` | `scanSessionId` 不是 GUID;`rawDataRetentionDays` 给了但不是正整数 | 上报 Sentry,新会话 |
+| `404` | `NOT_FOUND` | `--no-scan-session-route`:没有该接口的旧版服务 | 新会话,与现在相同 |
+| `405` | `METHOD_NOT_ALLOWED` | 非 `GET` | — |
+| `503` | `E_INACTIVE_SESSION` | `--inactive-session` | 沿用现有处理 |
+
+"未找到"**永远不是** `404`,`404` 只表示没有这个接口。
+
+### 用 curl 走一遍
+
+```sh
+npm run serve -- --sim-control --installed
+B=http://127.0.0.1:29083/scanpro/v1
+ID=3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55
+
+curl -s $B/scan-sessions/$ID
+# {"scanSessionId":"3f0c6c0e-…","exists":false,"updatedAt":null,"expiresAt":null}
+
+# 假装医生三天前扫过这个 case(控制路由,不属于契约)
+curl -s -X POST $B/_sim/scan-sessions -d "{\"scanSessionId\":\"$ID\",\"updatedAt\":\"$(date -v-3d +%Y-%m-%dT%H:%M:%S%z)\"}"
+
+curl -s "$B/scan-sessions/$ID?rawDataRetentionDays=7"   # exists: true,expiresAt = updatedAt + 7 天
+curl -s "$B/scan-sessions/$ID?rawDataRetentionDays=2"   # exists: false:超过 2 天的保留期
+
+curl -s -X DELETE $B/_sim/scan-sessions/$ID             # 医生在 ScanPro 里删掉了
+curl -s $B/scan-sessions/$ID                            # exists: false
+```
+
+(`date -v-3d` 是 macOS 的写法;Linux 用 `date -d '3 days ago' --iso-8601=seconds`。)
+
+### 模拟器开关
+
+**真实的 SprintRayScanService 没有这些开关。** 它们与 OTA 共用同一个开关对象,设置方式也相同:`npm run serve`
+参数、env 文件中的 `SCANPRO_SCAN_SESSION_*`,或 `/_sim` 控制路由(`--sim-control` / `SCANPRO_OTA_SIM_CONTROL=1`;
+桌面应用没有对应的面板)。
+
+| 参数 | Env | 作用 |
+|---|---|---|
+| `--scan-session-answer <auto\|exists\|missing>` | `SCANPRO_SCAN_SESSION_ANSWER` | `auto`(默认)按记录回答;`exists` / `missing` 对任何合法 id 强制给出结果,不用先拉起一次就能走到弹框和不弹框两条路径。强制 `exists` 时 `updatedAt` 为当前时间 |
+| `--scan-session-delay <s>` | `SCANPRO_SCAN_SESSION_DELAY_SEC` | 每次查询延迟这么久再返回。Web 端 3 s 超时,设为 `4` 即可测超时兜底 |
+| `--no-scan-session-route` | `SCANPRO_NO_SCAN_SESSION_ROUTE=1` | 旧版本机服务:该接口返回 `404` |
+| `--inactive-session` | — | 所有接口(包括这个)返回 `503 E_INACTIVE_SESSION` |
+
+控制路由新增的部分(与 OTA 的并列):
+
+```sh
+curl -s -X POST $B/_sim -d '{"scanSessionAnswer":"exists","scanSessionDelayMs":4000}'
+curl -s $B/_sim/scan-sessions                     # 已记录的会话,最新的在前
+curl -s -X POST $B/_sim/scan-sessions -d '{"scanSessionId":"<guid>","updatedAt":"<ISO-8601>"}'   # 记录一个;updatedAt 默认为当前时间
+curl -s -X DELETE $B/_sim/scan-sessions/<guid>    # 忘掉一个(在 ScanPro 里被删除)
+curl -s -X DELETE $B/_sim/scan-sessions           # 全部忘掉
+```
+
+### 超出契约的部分
+
+- **会话在拉起时记录**,而不是在 ScanPro 写入扫描数据时。医生拉起后没扫就关掉 ScanPro,也算 `exists: true`;
+  真实 ScanPro 此时可能没有可导入的数据,Web 端要能处理,契约把它当作正常会话。
+- **只有经过本服务的 `/start` 会记录**,深链拉起不会。
+- **清理发生在 `/start` 时**,用 payload 顶层的 `rawDataRetentionDays`,与契约描述一致;模拟器不会定时清理。
+- **一台电脑、一个 Windows 用户。** 不模拟按 Windows 用户分别存放;其他用户的场景用 `--inactive-session`。
+- **开关与 `/_sim/scan-sessions`** 只存在于本模拟器。
 
 ## 遥测
 

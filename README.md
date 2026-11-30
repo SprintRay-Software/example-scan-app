@@ -27,7 +27,8 @@ It ships two front ends over **one shared, fully-instrumented flow** (`src/core/
 Both front ends also serve the **local HTTP service on `127.0.0.1`** — the second way the web app
 can reach a desktop scanner, alongside the URL scheme (see
 [Local HTTP service](#local-http-service-127001)) — including a simulation of its **app update
-(OTA)** routes, with switches for every failure DS has to handle (see [OTA (update)](#ota-update)).
+(OTA)** routes, with switches for every failure DS has to handle (see [OTA (update)](#ota-update)),
+and its **continue-last-scan lookup** (see [Continue last scan (rescan)](#continue-last-scan-rescan)).
 
 The CLI and its core are **zero-dependency** (Node.js ≥ 18 built-ins only). Electron is an optional
 `devDependency`, pulled in only for the UI; `electron-builder` only for packaging.
@@ -738,7 +739,7 @@ took (hover for the endpoints). To run it on its own, without Electron:
 ```sh
 npm run serve                  # bind a port; /start launches the desktop app via the URL scheme
 npm run serve -- --run-flow    # /start instead exchanges the code and uploads a scan in-process
-npm run serve -- --help        # all options: port range, reported version/state, host check, OTA
+npm run serve -- --help        # all options: port range, reported version/state, host check, OTA, rescan
 ```
 
 Run headlessly, `/start` launches the app the way the real resident service does — by handing the
@@ -1163,6 +1164,116 @@ That is the same "close ScanOS to install" path the Scan tab has to handle.
   the running step ends under the version it started with, its events included.
 - **`http://` package URLs** are refused like the contract says, unless `--allow-http-package`.
 - **The switches and `/_sim`** exist only here.
+
+## Continue last scan (rescan)
+
+The local service also answers the lookup of `ScanPro_Rescan_API.md` (v1.1): before the web app
+launches ScanPro, it asks whether the raw scan data of an earlier scan session is still on this PC.
+If it is, the web app can offer **Continue last scan**, which is a normal `POST /start` with the
+**same `case.ID`**. ScanPro then imports the data it kept. There is no other new route and no new
+launch parameter. Use it to build and test the Start scan dialog and its fallbacks before any Allied
+Star build has the route.
+
+| Method | Path | Answers |
+|---|---|---|
+| `GET` | `/scanpro/v1/scan-sessions/{scanSessionId}[?rawDataRetentionDays=n]` | `200 { scanSessionId, exists, updatedAt, expiresAt }` |
+
+`scanSessionId` is the `case.ID` of the `/start` that opened the session: a GUID, compared
+case-insensitively and echoed as sent. `rawDataRetentionDays` is optional, a positive integer, and
+means the same as the launch payload field (default 7). `updatedAt` / `expiresAt` are ISO-8601 with
+an offset, `null` when `exists` is `false`.
+
+```json
+{ "scanSessionId": "04024e3b-ff28-4d6a-bdea-4c777e4cfb0d", "exists": true,
+  "updatedAt": "2026-11-27T10:00:00.000+08:00", "expiresAt": "2026-12-04T10:00:00.000+08:00" }
+```
+
+**Where the answer comes from.** The simulator has no raw scan data, so it keeps what the route
+reports. Every **successful** `POST /start` does what ScanPro does when it is launched:
+
+1. it purges every recorded session older than this launch's `rawDataRetentionDays` (top-level field
+   of the payload, default 7), finished or not;
+2. it records the launched `case.ID` as written now.
+
+The record is `<state dir>/scan-sessions/sessions.json` (`~/.sprintray-scanpro-example/` for
+`npm run serve`, the user-data dir in the desktop app). It survives restarts, like data on disk. A
+lookup then answers `exists: true` while `updatedAt + rawDataRetentionDays` is in the future.
+**Data past retention is `false` even before a launch purges it**, because the next `/start` would
+delete it before importing. A launch through the URL scheme (`openScanPro://…`) bypasses the service
+and records nothing; the web app's local-service path does.
+
+So the plain round trip needs no switch: Start scan → `/start` with `case.ID = X` → Start scan
+again → `GET /scan-sessions/X` → `exists: true` → Continue → `/start` with `case.ID = X` again.
+
+### Errors
+
+| Status | `error.code` | When | What the web app does (contract §5) |
+|---|---|---|---|
+| `200` | — | `exists: false`: never launched here, purged, past retention, or deleted | no dialog, new session |
+| `400` | `E_INVALID_ARGUMENT` | `scanSessionId` is not a GUID; `rawDataRetentionDays` given but not a positive integer | report to Sentry, new session |
+| `404` | `NOT_FOUND` | `--no-scan-session-route`: an older service without the route | new session, as today |
+| `405` | `METHOD_NOT_ALLOWED` | anything but `GET` | — |
+| `503` | `E_INACTIVE_SESSION` | `--inactive-session` | existing handling |
+
+"Not found" is **never** a `404`. A `404` only means the route is missing.
+
+### Walkthrough with curl
+
+```sh
+npm run serve -- --sim-control --installed
+B=http://127.0.0.1:29083/scanpro/v1
+ID=3f0c6c0e-8d3b-4f61-9a43-2b1f6e0d7c55
+
+curl -s $B/scan-sessions/$ID
+# {"scanSessionId":"3f0c6c0e-…","exists":false,"updatedAt":null,"expiresAt":null}
+
+# Pretend the doctor scanned this case three days ago (control route, not in the contract)
+curl -s -X POST $B/_sim/scan-sessions -d "{\"scanSessionId\":\"$ID\",\"updatedAt\":\"$(date -v-3d +%Y-%m-%dT%H:%M:%S%z)\"}"
+
+curl -s "$B/scan-sessions/$ID?rawDataRetentionDays=7"   # exists: true, expiresAt = updatedAt + 7 d
+curl -s "$B/scan-sessions/$ID?rawDataRetentionDays=2"   # exists: false: past a 2-day retention
+
+curl -s -X DELETE $B/_sim/scan-sessions/$ID             # the doctor deleted it in ScanPro
+curl -s $B/scan-sessions/$ID                            # exists: false
+```
+
+(`date -v-3d` is macOS; on Linux use `date -d '3 days ago' --iso-8601=seconds`.)
+
+### Simulator switches
+
+**None of these exist on a real SprintRayScanService.** They share the OTA switch object, so they are
+set the same three ways: `npm run serve` flags, `SCANPRO_SCAN_SESSION_*` in the env file, or the
+`/_sim` control route (`--sim-control` / `SCANPRO_OTA_SIM_CONTROL=1`; the desktop app has no panel
+for them).
+
+| Flag | Env | Effect |
+|---|---|---|
+| `--scan-session-answer <auto\|exists\|missing>` | `SCANPRO_SCAN_SESSION_ANSWER` | `auto` (default) answers from the record; `exists` / `missing` force the answer for any valid id, so the dialog and the no-dialog path can be reached without launching first. A forced `exists` reports `updatedAt` = now |
+| `--scan-session-delay <s>` | `SCANPRO_SCAN_SESSION_DELAY_SEC` | hold every lookup this long. The web app times out at 3 s, so `4` tests the timeout fallback |
+| `--no-scan-session-route` | `SCANPRO_NO_SCAN_SESSION_ROUTE=1` | an older local server: the route answers `404` |
+| `--inactive-session` | — | every route, this one included, answers `503 E_INACTIVE_SESSION` |
+
+Control-route additions, next to the OTA ones:
+
+```sh
+curl -s -X POST $B/_sim -d '{"scanSessionAnswer":"exists","scanSessionDelayMs":4000}'
+curl -s $B/_sim/scan-sessions                     # the recorded sessions, newest first
+curl -s -X POST $B/_sim/scan-sessions -d '{"scanSessionId":"<guid>","updatedAt":"<ISO-8601>"}'   # record one; updatedAt defaults to now
+curl -s -X DELETE $B/_sim/scan-sessions/<guid>    # forget one (deleted in ScanPro)
+curl -s -X DELETE $B/_sim/scan-sessions           # forget all
+```
+
+### Where this goes beyond the contract
+
+- **A session is recorded at launch**, not when ScanPro writes scan data. A launch where the doctor
+  closes ScanPro without scanning still counts as `exists: true`. A real ScanPro may have nothing to
+  import then, and the web app has to cope: the contract treats it as a normal session.
+- **Only `/start` through this service records.** A deep-link launch does not.
+- **The purge happens at `/start`**, using the payload's top-level `rawDataRetentionDays`, as
+  the contract describes. The simulator never purges on a timer.
+- **One machine, one Windows user.** Data per Windows user is not modelled; use
+  `--inactive-session` for the other-user case.
+- **The switches and `/_sim/scan-sessions`** exist only here.
 
 ## Telemetry
 
