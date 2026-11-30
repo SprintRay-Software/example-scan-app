@@ -6,12 +6,20 @@
 //   POST /scanpro/v1/update         -> { action, target, sessionId, package } -> { action, target, sessionId, phase, fromVersion, toVersion }
 //   GET  /scanpro/v1/update/status  -> { action, target, sessionId, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }
 //
+// and, for continuing the last scan, ScanPro_Rescan_API.md §4.1:
+//
+//   GET  /scanpro/v1/scan-sessions/{scanSessionId}[?rawDataRetentionDays=n]
+//                                   -> { scanSessionId, exists, updatedAt, expiresAt }
+//
 // Plus, only when explicitly enabled, the simulator's own control route — NOT part of any
 // contract, see handleSimControl below:
 //
 //   GET  /scanpro/v1/_sim          -> switches + OTA snapshot
 //   POST /scanpro/v1/_sim          -> change switches
 //   POST /scanpro/v1/_sim/reset    -> forget every update, package and OTA-installed version
+//   GET  /scanpro/v1/_sim/scan-sessions          -> the scan sessions recorded on this machine
+//   POST /scanpro/v1/_sim/scan-sessions          -> { scanSessionId, updatedAt? } record one (e.g. an old one)
+//   DELETE /scanpro/v1/_sim/scan-sessions[/{id}] -> forget one (deleted in ScanPro) or all
 //
 // The routes are pure HTTP plumbing: what "installed", "running" and "start" actually mean
 // is supplied by the caller as a `service` object, so the Electron app (where this example
@@ -28,6 +36,7 @@ import { Buffer } from 'node:buffer';
 
 import { decodeArgument } from './argument.js';
 import { OtaRequestError } from './ota/errors.js';
+import { DEFAULT_RAW_DATA_RETENTION_DAYS, GUID_RE, parseRetentionDays } from './scan-sessions.js';
 
 export const API_PREFIX = '/scanpro/v1';
 export const SERVICE_NAME = 'SprintRayScanService';
@@ -169,7 +178,7 @@ async function handleStatus(res, service, ota, cors) {
   );
 }
 
-async function handleStart(req, res, service, cors, log) {
+async function handleStart(req, res, service, cors, log, scanSessions) {
   let raw;
   try {
     raw = await readBody(req);
@@ -218,6 +227,15 @@ async function handleStart(req, res, service, cors, log) {
     if (!started) {
       payload.errorCode = result.errorCode ?? 'START_FAILED';
       payload.message = result.message ?? 'ScanPro could not be started';
+    } else if (scanSessions) {
+      // ScanPro is up: it purges raw data past this launch's retention, then scans into case.ID.
+      try {
+        const rec = scanSessions.recordLaunch(decoded);
+        if (rec.purged.length > 0) log(`raw data purged at launch (retention ${rec.retentionDays} d): ${rec.purged.join(', ')}`);
+        if (rec.scanSessionId) log(`scan session ${rec.scanSessionId} recorded (continue-last-scan lookup will find it)`);
+      } catch (err) {
+        log(`could not record the scan session: ${err.message}`);
+      }
     }
     sendJson(res, 200, payload, cors);
   } catch (err) {
@@ -266,10 +284,67 @@ async function handleUpdate(req, res, ota, cors, log) {
   }
 }
 
+// GET /scanpro/v1/scan-sessions/{scanSessionId} (ScanPro_Rescan_API.md §4.1). "Not found" is a 200
+// with exists = false; a 404 only ever means "this local server has no such route".
+async function handleScanSession(req, res, url, scanSessionId, scanSessions, sim, cors, log) {
+  if (!GUID_RE.test(scanSessionId)) {
+    sendError(res, 400, 'E_INVALID_ARGUMENT', '`scanSessionId` must be a GUID', cors);
+    return;
+  }
+  let retentionDays = DEFAULT_RAW_DATA_RETENTION_DAYS;
+  if (url.searchParams.has('rawDataRetentionDays')) {
+    retentionDays = parseRetentionDays(url.searchParams.get('rawDataRetentionDays'));
+    if (retentionDays === null) {
+      sendError(res, 400, 'E_INVALID_ARGUMENT', '`rawDataRetentionDays` must be a positive integer', cors);
+      return;
+    }
+  }
+  const delayMs = sim?.scanSessionDelayMs ?? 0;
+  if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+  const body = scanSessions.lookup(scanSessionId, retentionDays, sim?.scanSessionAnswer ?? 'auto');
+  log(`scan session ${scanSessionId} → exists=${body.exists}${delayMs > 0 ? ` (after ${delayMs} ms)` : ''}`);
+  sendJson(res, 200, body, cors);
+}
+
+async function handleScanSessionControl(req, res, sub, scanSessions, cors) {
+  // sub is what follows /_sim/scan-sessions: '' or '/{id}'
+  const id = sub.startsWith('/') ? decodeURIComponent(sub.slice(1)) : null;
+  if (!scanSessions) {
+    sendError(res, 404, 'NOT_FOUND', 'the scan-session simulation is off', cors);
+    return;
+  }
+  if (id === null && req.method === 'GET') {
+    sendJson(res, 200, { sessions: scanSessions.list() }, cors);
+    return;
+  }
+  if (id === null && req.method === 'POST') {
+    const body = await readJsonBody(req, res, cors, 'INVALID_JSON');
+    if (body === undefined) return;
+    try {
+      scanSessions.seed(body.scanSessionId, body.updatedAt);
+    } catch (err) {
+      sendError(res, 400, 'INVALID_SCAN_SESSION', err.message, cors);
+      return;
+    }
+    sendJson(res, 200, { sessions: scanSessions.list() }, cors);
+    return;
+  }
+  if (req.method === 'DELETE') {
+    const removed = scanSessions.forget(id ?? undefined);
+    sendJson(res, 200, { removed, sessions: scanSessions.list() }, cors);
+    return;
+  }
+  sendError(res, 404, 'NOT_FOUND', `no simulator control route for ${req.method} /_sim/scan-sessions${sub}`, cors);
+}
+
 // The simulator's control route. Off unless the host turns it on (`serve --sim-control`), because a
 // loopback route that changes behaviour is exactly the kind of thing a real service must not have.
-async function handleSimControl(req, res, pathname, control, cors) {
+async function handleSimControl(req, res, pathname, control, cors, scanSessions) {
   const sub = pathname.slice(`${API_PREFIX}/_sim`.length);
+  if (sub === '/scan-sessions' || sub.startsWith('/scan-sessions/')) {
+    await handleScanSessionControl(req, res, sub.slice('/scan-sessions'.length), scanSessions, cors);
+    return;
+  }
   if (sub === '' && req.method === 'GET') {
     sendJson(res, 200, control.snapshot(), cors);
     return;
@@ -310,6 +385,8 @@ async function handleSimControl(req, res, pathname, control, cors) {
  * @param {object|null} [opts.sim]  the simulator switches (see ota/sim.js)
  * @param {{ snapshot: () => object, patch: (p: object) => void, reset: () => void }|null} [opts.control]
  *   the /_sim control route's backing; null keeps the route off (the default)
+ * @param {object|null} [opts.scanSessions]  the scan-session record (see scan-sessions.js); null =
+ *   no GET /scan-sessions/{id}, like a local server released before the rescan contract
  */
 export function createRequestHandler({
   service,
@@ -319,10 +396,12 @@ export function createRequestHandler({
   getOta = () => null,
   sim = null,
   control = null,
+  scanSessions = null,
 }) {
   return function handleRequest(req, res) {
     // req.url is a path here (an origin-form request target), so any base works.
-    const pathname = new URL(req.url, 'http://127.0.0.1').pathname.replace(/\/+$/, '') || '/';
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
     const isControl = control && (pathname === `${API_PREFIX}/_sim` || pathname.startsWith(`${API_PREFIX}/_sim/`));
 
     // A server that belongs to another desktop session answers every path — OPTIONS included —
@@ -353,7 +432,7 @@ export function createRequestHandler({
     log(`${req.method} ${pathname}`);
 
     if (isControl) {
-      handleSimControl(req, res, pathname, control, cors).catch((err) =>
+      handleSimControl(req, res, pathname, control, cors, scanSessions).catch((err) =>
         sendError(res, 500, 'SIM_CONTROL_ERROR', err.message, cors)
       );
       return;
@@ -397,8 +476,28 @@ export function createRequestHandler({
         sendError(res, 405, 'METHOD_NOT_ALLOWED', 'use POST', { ...cors, Allow: 'POST, OPTIONS' });
         return;
       }
-      handleStart(req, res, service, cors, log).catch((err) =>
+      handleStart(req, res, service, cors, log, scanSessions).catch((err) =>
         sendError(res, 500, 'START_ERROR', err.message, cors)
+      );
+      return;
+    }
+
+    // `noScanSessionRoute` plays a local server released before the rescan contract: the web reads
+    // its 404 as "cannot tell" and launches a new session, as it does today.
+    const sessionPrefix = `${API_PREFIX}/scan-sessions/`;
+    if (scanSessions && !sim?.noScanSessionRoute && pathname.startsWith(sessionPrefix) && !pathname.slice(sessionPrefix.length).includes('/')) {
+      if (req.method !== 'GET') {
+        sendError(res, 405, 'METHOD_NOT_ALLOWED', 'use GET', { ...cors, Allow: 'GET, OPTIONS' });
+        return;
+      }
+      let id;
+      try {
+        id = decodeURIComponent(pathname.slice(sessionPrefix.length));
+      } catch {
+        id = '';
+      }
+      handleScanSession(req, res, url, id, scanSessions, sim, cors, log).catch((err) =>
+        sendError(res, 500, 'E_UNKNOWN', err.message, cors)
       );
       return;
     }

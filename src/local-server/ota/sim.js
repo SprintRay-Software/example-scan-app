@@ -1,4 +1,4 @@
-// Simulator switches for the OTA part of the local server.
+// Simulator switches for the OTA part of the local server, and the few for its rescan lookup.
 //
 // NONE of this is in the contract. A real SprintRayScanService has no such knobs; they exist so
 // DS can drive the Scan tab through every branch of ScanPro_OTA_API.md on demand — a failure code
@@ -36,6 +36,11 @@ export const STALL_PHASES = Object.freeze(['downloading', 'verifying', 'installi
 const PRECONDITION_CODES = new Set(['E_INSUFFICIENT_DISK_SPACE']);
 
 export const DOWNLOAD_MODES = Object.freeze(['simulated', 'real']);
+
+// How GET /scan-sessions/{id} (ScanPro_Rescan_API.md) answers. 'auto' follows the sessions this
+// machine really launched (see ../scan-sessions.js); 'exists' / 'missing' force the answer for any
+// valid id, so the web's dialog and its no-dialog path can be reached without launching first.
+export const SCAN_SESSION_ANSWERS = Object.freeze(['auto', 'exists', 'missing']);
 
 // The version of ScanPro_OTA_API.md the service plays. 1.2 is the current one: `sessionId` is
 // required, echoed and stamped on the `app.update_*` events. 1.1 plays a local server released
@@ -75,6 +80,12 @@ export function defaultSim() {
     noUpdateRoute: false,
     // The server belongs to another desktop session → every route, OPTIONS too, answers 503.
     inactiveSession: false,
+    // Rescan (ScanPro_Rescan_API.md). An older local server without GET /scan-sessions/{id}: 404.
+    noScanSessionRoute: false,
+    // Force the lookup's answer: 'auto' | 'exists' | 'missing' (see SCAN_SESSION_ANSWERS).
+    scanSessionAnswer: 'auto',
+    // Hold every lookup this long before answering — past 3000 the web's timeout fires first.
+    scanSessionDelayMs: 0,
     // What a restarted service does with a download the previous one did not finish. 'resume' carries
     // on (the web page reopened after a reboot still sees progress); 'fail' settles it as
     // E_DOWNLOAD_FAILED. The contract does not say which — DS should handle both.
@@ -146,8 +157,8 @@ export function faultMatches(fault, action, phase) {
   return Boolean(fault) && fault.phase === phase && (!fault.action || fault.action === action);
 }
 
-const BOOL_KEYS = ['portSwitch', 'signatureInvalid', 'versionMismatch', 'unsupported', 'noUpdateRoute', 'inactiveSession', 'allowHttpPackageUrl'];
-const INT_KEYS = ['simulatedSizeBytes', 'downloadBytesPerSec', 'verifyMs', 'installMs', 'restartingHoldMs', 'restartDelayMs'];
+const BOOL_KEYS = ['portSwitch', 'signatureInvalid', 'versionMismatch', 'unsupported', 'noUpdateRoute', 'inactiveSession', 'allowHttpPackageUrl', 'noScanSessionRoute'];
+const INT_KEYS = ['simulatedSizeBytes', 'downloadBytesPerSec', 'verifyMs', 'installMs', 'restartingHoldMs', 'restartDelayMs', 'scanSessionDelayMs'];
 
 /**
  * Apply a partial update to the switches, validating every key. Unknown keys are refused so a
@@ -171,6 +182,9 @@ export function applySimPatch(sim, patch = {}) {
     } else if (key === 'downloadMode') {
       if (!DOWNLOAD_MODES.includes(value)) throw new Error(`downloadMode must be one of ${DOWNLOAD_MODES.join(', ')}`);
       next.downloadMode = value;
+    } else if (key === 'scanSessionAnswer') {
+      if (!SCAN_SESSION_ANSWERS.includes(value)) throw new Error(`scanSessionAnswer must be one of ${SCAN_SESSION_ANSWERS.join(', ')}`);
+      next.scanSessionAnswer = value;
     } else if (key === 'interruptedDownload') {
       if (!['resume', 'fail'].includes(value)) throw new Error('interruptedDownload must be "resume" or "fail"');
       next.interruptedDownload = value;
