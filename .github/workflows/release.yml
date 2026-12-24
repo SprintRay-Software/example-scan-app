@@ -30,10 +30,10 @@ jobs:
             platform: win
             os: windows-latest
             build_args: --win --x64
-          # macos-14 is the Apple-silicon runner, so the arm64 build is native.
+          # macos-15 is an Apple-silicon runner, so the arm64 build is native.
           - label: macos-arm64
             platform: mac
-            os: macos-14
+            os: macos-15
             build_args: --mac --arm64
 
     steps:
