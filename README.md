@@ -1482,9 +1482,6 @@ fifty times faster, kills and restarts included.
 ### Where this goes beyond the contract
 
 - **The switches, the timings and `/_sim/remote-support`** exist only here.
-- **An item of `result.truncated` is `{ "path": … }`.** The contract does not define its fields.
-- **A final report the server refuses with a `400`** is replaced once by `E_INTERNAL` and then
-  dropped, so that one bad report cannot block every later command.
 - **Not simulated**: the lower priority of the collecting thread, and the system's proxy settings.
 
 ## Exit codes
