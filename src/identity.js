@@ -6,8 +6,8 @@
 //   installationId  one install of this app, stable until it is reinstalled.
 //
 // Both are persisted next to each other in a small JSON file. A machine id we cannot read
-// (locked-down host, unsupported platform) degrades to a persisted random uuid: still stable
-// for this install, just not shared between reinstalls.
+// (locked-down host, unsupported platform) degrades to a hash of a random uuid, persisted: the same
+// 64 lowercase hex characters, still stable for this install, just not shared between reinstalls.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -18,6 +18,9 @@ import { run } from './scheme/exec.js';
 
 export const DEFAULT_STATE_DIR = join(homedir(), '.sprintray-scanpro-example');
 const IDENTITY_FILE = 'identity.json';
+// The only shape a deviceId may have: it is a path segment of the remote-command API, which refuses
+// anything else.
+const DEVICE_ID = /^[0-9a-f]{64}$/;
 
 // Read the OS machine id. Returns null when it cannot be determined.
 async function readMachineId() {
@@ -64,11 +67,15 @@ function hash(value) {
  */
 export async function loadIdentity(stateDir = DEFAULT_STATE_DIR) {
   const file = join(stateDir, IDENTITY_FILE);
+  let installationId = randomUUID();
 
   try {
     const saved = JSON.parse(await readFile(file, 'utf8'));
-    if (saved?.installationId && saved?.deviceId) {
-      return { installationId: saved.installationId, deviceId: saved.deviceId, persisted: true };
+    if (saved?.installationId) {
+      if (DEVICE_ID.test(saved.deviceId)) {
+        return { installationId: saved.installationId, deviceId: saved.deviceId, persisted: true };
+      }
+      installationId = saved.installationId; // still this install; only the device id is made again
     }
   } catch {
     // no usable file yet — fall through and create one
@@ -76,7 +83,7 @@ export async function loadIdentity(stateDir = DEFAULT_STATE_DIR) {
 
   const machineId = await readMachineId();
   const identity = {
-    installationId: randomUUID(),
+    installationId,
     // Salted with a constant so the same machine id used elsewhere cannot be correlated
     // back to this hash, while staying stable for this app.
     deviceId: hash(`sprintray-scanpro-example:${machineId ?? randomUUID()}`),
