@@ -110,7 +110,7 @@ function buildApp({ appVersion, installPath, installationId, build, channel }) {
   return app;
 }
 
-export async function buildDevice(deviceId) {
+async function buildDevice(deviceId) {
   const os = { platform: telemetryPlatform(), version: await osVersion() };
   // The architecture enum only covers these two; omit anything else rather than fail schema.
   if (arch() === 'x64' || arch() === 'arm64') os.architecture = arch();

@@ -1,11 +1,11 @@
-// SprintRay's side of the remote-command contract, small enough to read: the device routes, the log
-// bundles, the object storage behind the upload URL, and an MQTT 5 broker with persistent sessions.
+// SprintRay's side of the remote-command contract, small enough to read: the device routes, the
+// object storage behind the upload URL, and an MQTT 5 broker with persistent sessions.
 //
-// It keeps the contract's promises (one lease at a time, a bundle only for a running command, no
-// `succeeded` without a bundle), so a client that breaks a rule gets the error the real one gives.
+// It keeps the contract's promises (one lease at a time, a new bundle for every link, no `succeeded`
+// without a stored file), so a client that breaks a rule gets the error the real one gives.
 // Tests push single answers in front of that with `answer(call, …)`.
 
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createTcpServer } from 'node:net';
@@ -21,7 +21,7 @@ export const USERNAME = 'scanos?x-amz-customauthorizer-signature=c2VjcmV0%3D&tok
 
 export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, broker = null, schedule = {} } = {}) {
   const commands = [];
-  const bundles = new Map();
+  const bundles = new Map(); // id -> { deviceId, fileName, object }
   const calls = []; // every request, in order
   const scripted = {}; // call -> answers to give first
   const state = { mqttEnabled, disabled: false, credentials: {} };
@@ -35,10 +35,7 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
     let command = null;
     if (next) {
       Object.assign(next, { status: 'leased', leaseId: randomUUID(), leaseUntil: now() + 60, attempt: next.attempt + 1 });
-      command = {
-        commandId: next.commandId, type: next.type, leaseId: next.leaseId, leaseSeconds: 60,
-        attempt: next.attempt, params: next.params, expiresAt: '2027-07-20T08:00:00Z',
-      };
+      command = { id: next.commandId, type: next.type, leaseId: next.leaseId, params: next.params };
     }
     return {
       status: 200,
@@ -50,17 +47,20 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
     };
   }
 
-  function update(commandId, body) {
+  function update(deviceId, commandId, body) {
     const c = commands.find((x) => x.commandId === commandId);
     if (!c) return error(404, 'COMMAND_NOT_FOUND');
     if (c.leaseId !== body.leaseId) return error(409, 'LEASE_LOST');
     if (c.final) return c.final === JSON.stringify(body) ? { status: 200, body: { status: c.status } } : error(409, 'COMMAND_NOT_RUNNING');
     if (body.status === 'running') {
       Object.assign(c, { status: 'running', leaseUntil: now() + 300, starts: c.starts + (c.status === 'running' ? 0 : 1) });
-      return { status: 200, body: { status: 'running', leaseSeconds: 300, cancelRequested: c.cancelRequested } };
+      return { status: 200, body: { status: 'running', cancelRequested: c.cancelRequested } };
     }
     if (body.status === 'succeeded' && c.status !== 'running') return error(409, 'COMMAND_NOT_RUNNING');
-    if (body.status === 'succeeded' && bundles.get(commandId)?.status !== 'received') return error(409, 'RESULT_NOT_VERIFIED');
+    if (body.status === 'succeeded') {
+      const bundle = bundles.get(body.result?.logBundleId);
+      if (!bundle?.object?.length || bundle.deviceId !== deviceId) return error(409, 'RESULT_NOT_VERIFIED');
+    }
     if (body.errorCode === 'E_INTERRUPTED') {
       Object.assign(c, { status: 'queued', leaseId: null });
       c.reports.push(body);
@@ -71,36 +71,19 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
     return { status: 200, body: { status: body.status } };
   }
 
-  function register(body) {
-    const c = commands.find((x) => x.commandId === body.bundleId);
-    if (c?.status !== 'running') return error(409, 'COMMAND_NOT_RUNNING');
-    if (bundles.get(body.bundleId)?.status === 'received') return { status: 200, body: { bundleId: body.bundleId, status: 'received' } };
-    bundles.set(body.bundleId, { status: 'awaiting_upload', registration: body, object: null });
-    return {
-      status: 200,
-      body: {
-        bundleId: body.bundleId, status: 'awaiting_upload', uploadMethod: 'PUT',
-        uploadUrl: `${server.url}/storage/${body.bundleId}?X-Amz-Signature=signature-do-not-log`,
-        uploadHeaders: { 'Content-Type': 'application/zip' },
-      },
-    };
+  function link(deviceId, { fileName }) {
+    if (!/^.{1,251}\.zip$/.test(fileName)) return error(400, 'SCHEMA_INVALID');
+    const id = randomUUID();
+    bundles.set(id, { deviceId, fileName, object: null });
+    return { status: 200, body: { id, uploadUrl: `${server.url}/storage/${id}?X-Amz-Signature=signature-do-not-log` } };
   }
 
-  function confirm(bundleId) {
-    const b = bundles.get(bundleId);
-    if (!b) return error(404, 'BUNDLE_NOT_FOUND');
-    if (!b.object) return error(409, 'OBJECT_NOT_FOUND');
-    if (b.object.length !== b.registration.file.sizeBytes) return error(409, 'SIZE_MISMATCH');
-    b.status = 'received';
-    b.confirmations = (b.confirmations ?? 0) + 1;
-    return { status: 200, body: { bundleId, status: 'received', sizeBytes: b.object.length } };
-  }
-
-  function route(method, path, body, raw) {
+  function route(method, path, body, raw, headers) {
     const device = path.match(/^\/remote-support\/allied-star\/devices\/([0-9a-f]{64})\/(.+)$/);
     if (device) {
       const [, deviceId, rest] = device;
       if (method === 'POST' && rest === 'commands:claim') return { call: 'claim', deviceId, run: claim };
+      if (method === 'POST' && rest === 'log-bundles') return { call: 'link', deviceId, run: () => link(deviceId, body) };
       if (method === 'POST' && rest === 'mqtt-credentials') {
         return {
           call: 'credentials', deviceId,
@@ -120,17 +103,16 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
       const id = rest.match(/^commands\/([0-9a-f-]{36})$/)?.[1];
       if (method === 'PATCH' && id) {
         const first = commands.find((c) => c.commandId === id)?.status !== 'running';
-        return { call: body.status === 'running' ? (first ? 'running' : 'renew') : 'result', deviceId, run: () => update(id, body) };
+        return { call: body.status === 'running' ? (first ? 'running' : 'renew') : 'result', deviceId, run: () => update(deviceId, id, body) };
       }
     }
-    if (method === 'POST' && path === '/telemetry/allied-star/log-bundles') return { call: 'register', run: () => register(body) };
-    const bundleId = path.match(/^\/telemetry\/allied-star\/log-bundles\/([0-9a-f-]{36})$/)?.[1];
-    if (method === 'PATCH' && bundleId) return { call: 'confirm', run: () => confirm(bundleId) };
     const stored = path.match(/^\/storage\/([0-9a-f-]{36})$/)?.[1];
     if (method === 'PUT' && stored) {
       return {
         call: 'put',
         run: () => {
+          // The content type is part of what the link is signed for.
+          if (headers['content-type'] !== 'application/zip') return { status: 403, body: 'SignatureDoesNotMatch' };
           bundles.get(stored).object = raw;
           return { status: 200, body: '' };
         },
@@ -146,7 +128,7 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
       const raw = Buffer.concat(chunks);
       const path = req.url.split('?')[0];
       const body = req.method === 'PUT' ? null : JSON.parse(raw.toString() || 'null');
-      const match = route(req.method, path, body, raw);
+      const match = route(req.method, path, body, raw, req.headers);
       const storage = path.startsWith('/storage/');
       let out;
       if (!match || (!storage && req.headers['x-api-key'] !== API_KEY)) out = { status: 403, body: { message: 'Forbidden' } };
@@ -175,6 +157,8 @@ export async function startFakeServer({ secondMs = 1000, mqttEnabled = true, bro
     error,
     count: (call) => calls.filter((c) => c.call === call).length,
     of: (call) => calls.filter((c) => c.call === call),
+    /** The bundle a command was reported with. */
+    bundleOf: (command) => bundles.get(command.reports.at(-1).result.logBundleId),
     /** Give these answers to the next requests of this kind. A function gets the real answer to call for. */
     answer: (call, ...answers) => (scripted[call] ??= []).push(...answers),
     issue({ params = {}, type = 'logs.collect', notify = true, commandId = randomUUID() } = {}) {
@@ -318,5 +302,3 @@ export function readZip(zip) {
   }
   return files;
 }
-
-export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');

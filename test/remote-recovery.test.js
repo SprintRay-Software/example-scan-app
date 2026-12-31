@@ -105,8 +105,8 @@ describe('killed and started again', { concurrency: 4 }, () => {
       assert.deepEqual(command.reports.map((r) => r.errorCode ?? r.status), EXPECTED[step].reports);
       assert.equal(command.starts, EXPECTED[step].starts);
       assert.equal(server.count('put'), EXPECTED[step].puts);
-      assert.equal(server.bundles.size, 1, 'one bundle, however often it ran');
-      assert.equal(server.bundles.get(command.commandId).confirmations, 1);
+      assert.equal(server.bundles.size, EXPECTED[step].puts, 'every upload is a bundle of its own');
+      assert.equal(server.bundleOf(command).object.length > 0, true, 'and one of them is the result');
       assert.deepEqual(leftovers(), []);
     });
   }
@@ -126,9 +126,10 @@ describe('killed and started again', { concurrency: 4 }, () => {
     const { server, serve, local, root } = await world(t);
     const child = serve('--remote-commands');
     await until(() => server.count('claim') > 0, 'the startup claim', 20_000);
-    const { deviceId } = await local('/status');
+    const { deviceId, version } = await local('/status');
     assert.match(deviceId, /^[0-9a-f]{64}$/);
     assert.equal(server.of('claim')[0].deviceId, deviceId);
+    assert.deepEqual(server.of('claim')[0].body, { appVersion: version }, 'and the version is the same one, too');
     assert.equal((await loadIdentity(root)).deviceId, deviceId, 'what telemetry loads');
     assert.equal((await local('/_sim/remote-support')).deviceId, deviceId);
     assert.ok(!child.output.includes(API_KEY));
@@ -204,12 +205,13 @@ describe('with the service', () => {
   test('an app update stops the command first and the new service finishes it', async (t) => {
     const server = await startFakeServer({ mqttEnabled: false });
     const root = mkdtempSync(join(tmpdir(), 'remote-ota-'));
-    const sim = applyRemoteSimPatch(defaultRemoteSim(), { slowCollectSeconds: 600 });
+    const sim = applyRemoteSimPatch(defaultRemoteSim(), { scanUploading: true }); // holds the command back
+    const env = { SCANPRO_BASE_URL: server.url, SCANPRO_API_KEY: API_KEY, SCANPRO_REMOTE_TIMINGS: 'claimMinInterval=0.2' };
     const service = await startScanProLocalServer({
       service: { getStatus: () => ({ installed: true, running: false, version: '1.0.44.9' }), start: () => ({ started: true }) },
       options: { portRangeStart: 39390, portRangeEnd: 39399, stateDir: root },
       ota: { stateDir: root, emitTelemetry: () => {} },
-      remoteSupport: { config: loadRemoteSupportConfig({ SCANPRO_BASE_URL: server.url, SCANPRO_API_KEY: API_KEY }), sim, testing: { tempRoot: root } },
+      remoteSupport: { config: loadRemoteSupportConfig(env, true), sim, testing: { tempRoot: root } },
     });
     t.after(async () => {
       await service.close();
@@ -234,11 +236,17 @@ describe('with the service', () => {
     await post('install');
     await until(() => command.reports.length === 1, 'the command to be handed back');
     assert.equal(command.reports[0].errorCode, 'E_INTERRUPTED');
-    applyRemoteSimPatch(sim, { slowCollectSeconds: 0 });
-    await until(() => command.status === 'succeeded', 'the new service to finish it');
-    const versions = server.of('claim').map((c) => c.body.localServerVersion);
-    assert.equal(versions[0], '1.0.44.9');
-    assert.equal(versions.at(-1), '1.0.45.0');
-    assert.ok(readZip(server.bundles.get(command.commandId).object).has('manifest.json'));
+    await until(() => command.starts === 2, 'the new service to start it');
+    const versions = () => server.of('claim').map((c) => c.body.appVersion);
+    assert.equal(versions()[0], '1.0.44.9');
+    assert.equal(versions().at(-1), '1.0.45.0');
+
+    // The version can change without a restart, too: here the simulated update is forgotten.
+    const claimed = server.count('claim');
+    service.ota.reset();
+    applyRemoteSimPatch(sim, { scanUploading: false });
+    await until(() => command.status === 'succeeded' && server.count('claim') > claimed, 'the end and the next claim');
+    assert.equal(versions().at(-1), '1.0.44.9', 'a claim says what /status says at that moment');
+    assert.ok(readZip(server.bundleOf(command).object).has('SprintRayScanService.log'));
   });
 });

@@ -14,15 +14,16 @@ import { createNetwork } from '../src/remote-support/network.js';
 import { defaultRemoteSim } from '../src/remote-support/sim.js';
 import { createTime } from '../src/remote-support/time.js';
 import { startFakeBroker, USERNAME } from './helpers/fake-remote-server.js';
-import { DEVICE_ID, pass, SECOND_MS, setup, until } from './helpers/remote-client.js';
+import { DEVICE_ID, pass, reasons, SECOND_MS, setup, until } from './helpers/remote-client.js';
 
 const connected = (client) => () => client.snapshot().mqtt.state === 'connected';
 const ended = (command) => () => ['succeeded', 'failed', 'cancelled'].includes(command.status);
-const triggers = (server) => server.of('claim').map((c) => c.body.trigger);
-// Connected, and the claim that follows every connection is done.
-async function settled({ client, server }) {
+// Connected, and the claim that follows every connection is done. It is a "resync", or the "poll" that
+// was due before it: on a busy computer connecting can take a minute of this clock.
+const afterConnecting = (client) => client.lines.find((l) => /claim \((resync|poll), mqtt connected\) -> HTTP 200/.test(l));
+async function settled({ client }) {
   await until(connected(client), 'MQTT');
-  await until(() => triggers(server).includes('resync'), 'the resync claim');
+  await until(() => afterConnecting(client), 'the claim after the connection');
 }
 
 describe('connecting', { concurrency: 6 }, () => {
@@ -41,9 +42,7 @@ describe('connecting', { concurrency: 6 }, () => {
     const [subscription] = env.broker.of('subscribe')[0].packet.subscriptions;
     assert.equal(subscription.topic, `scanos/test/${DEVICE_ID}/commands`);
     assert.equal(subscription.qos, 1);
-    assert.deepEqual(triggers(env.server).slice(0, 2), ['startup', 'resync']);
-    assert.equal(env.server.of('claim')[1].body.mqttState, 'connected');
-    assert.equal(env.server.of('claim')[1].body.mqttError, undefined);
+    assert.equal(reasons(env.client)[0], 'startup');
   });
 
   test('a notification brings the command at once, whatever is in it', async (t) => {
@@ -53,9 +52,9 @@ describe('connecting', { concurrency: 6 }, () => {
     const earlier = env.server.count('claim');
     const command = env.server.issue();
     await until(ended(command), 'the end');
-    assert.equal(triggers(env.server)[earlier], 'notification', 'the claim that fetched it was not a poll');
+    assert.equal(reasons(env.client)[earlier], 'notification', 'the claim that fetched it was not a poll');
     await until(() => env.broker.of('puback').length === 1, 'the PUBACK');
-    await until(() => triggers(env.server).at(-1) === 'next', 'the next claim');
+    await until(() => reasons(env.client).at(-1) === 'next', 'the next claim');
     await pass(6);
     const before = env.server.count('claim');
     env.broker.publish('not json at all');
@@ -143,9 +142,8 @@ describe('losing the connection', { concurrency: 6 }, () => {
     const command = env.server.issue({ notify: false });
     await until(ended(command), 'the end, by polling');
     assert.equal(command.status, 'succeeded');
-    const claim = env.server.of('claim').at(-1).body;
-    assert.equal(claim.mqttState, 'disconnected');
-    assert.match(claim.mqttError, /^(ping|tcp)_timeout$/);
+    const claim = env.client.lines.findLast((l) => l.includes(`command ${command.commandId}`) && l.includes('claim ('));
+    assert.match(claim, /claim \(poll, mqtt disconnected: (ping|tcp)_timeout\) -> /);
   });
 
   test('MQTT that never gets through leaves everything working', async (t) => {
@@ -282,7 +280,7 @@ describe('the pace of the polls', { concurrency: 6 }, () => {
     await until(() => command, 'the renewal');
     const before = env.server.count('claim');
     await until(ended(command), 'the command');
-    assert.equal(triggers(env.server)[before], 'poll');
+    assert.equal(reasons(env.client)[before], 'poll');
   });
 });
 
@@ -298,7 +296,7 @@ describe('being told to stay away', { concurrency: 6 }, () => {
     await until(() => commands.every((c) => ended(c)()), 'all three');
     for (const c of commands) assert.equal(c.starts, 1);
     assert.equal(env.broker.of('connect').length, connects, 'the two do not throw each other out');
-    await until(() => env.server.of('claim').some((c) => c.body.mqttState === 'conflict'), 'a claim that says so');
+    await until(() => env.client.lines.some((l) => /claim \(\w+, mqtt conflict/.test(l)), 'a claim meanwhile');
     await second.stop();
     await until(connected(env.client), 'the try after the hour');
   });
@@ -311,7 +309,7 @@ describe('being told to stay away', { concurrency: 6 }, () => {
     await until(() => env.broker.connections() === 0, 'the end of the connection');
     const command = env.server.issue();
     await until(ended(command), 'a command by polling');
-    assert.equal(env.server.of('claim').at(-1).body.mqttState, 'disabled');
+    assert.ok(env.client.lines.some((l) => l.includes(`-> HTTP 200, command ${command.commandId}`) && l.includes('claim (poll, mqtt disabled)')));
     env.server.state.mqttEnabled = true;
     await until(connected(env.client), 'the switch-on');
   });

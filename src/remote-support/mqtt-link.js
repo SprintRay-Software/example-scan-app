@@ -12,8 +12,7 @@
 // one, so an old socket — above all the DISCONNECT 0x8E it gets when its successor takes over the
 // client id — cannot touch the state of the new one (§6.4).
 //
-// The states are the values of `mqttState` in the claim request: connected (and subscribed),
-// disconnected, conflict, disabled.
+// The states: connected (and subscribed), disconnected, conflict (§6.4), disabled (§5.5).
 
 import { describeAnswer, errorName } from './api.js';
 
@@ -70,7 +69,7 @@ export function createMqttLink({
   onSubscribed, onNotification, onLost, onStable, onDeviceDisabled,
 }) {
   let state = 'disconnected';
-  let error; // why there is no connection, in the contract's `mqttError` spelling
+  let error; // why there is no connection: a short stable name such as dns_error or connack_0x87
   let stable = false;
   let generation = 0;
   let client = null;

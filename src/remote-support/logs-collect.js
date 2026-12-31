@@ -1,29 +1,38 @@
 // The `logs.collect` command (§9): prepare a bundle, and send it.
 //
 // The logs are generated (./sample-logs.js); everything after that — the choice of files, the size
-// rules, the manifest, the registration — is what a real client does.
+// rules, the upload — is what a real client does.
 
-import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { copyFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 
-import { buildDevice, isoWithOffset } from '../telemetry.js';
 import { collectLogs, parseCollectParams } from './collect.js';
 import { writeSampleLogs } from './sample-logs.js';
 import { uploadBundle } from './upload.js';
 
-const SCANPRO_NAME = 'ScanPro';
+const pad = (n, width = 2) => String(n).padStart(width, '0');
 
 function stamp(date) {
-  const pad = (n, width = 2) => String(n).padStart(width, '0');
   return (
     `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}` +
     `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
   );
 }
 
-// A path without the name of the account it belongs to.
-const withoutHome = (path) => String(path).split(homedir()).join('%USERPROFILE%');
+/** This computer's time zone. The logs carry local times without one. */
+export function describeTimeZone(date = new Date()) {
+  const minutes = -date.getTimezoneOffset();
+  const size = Math.abs(minutes);
+  const offset = `UTC${minutes < 0 ? '-' : '+'}${pad(Math.floor(size / 60))}:${pad(size % 60)}`;
+  return `${offset} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`;
+}
+
+/** The one line that says what a reader of the bundle cannot see in it (§9.2). */
+export function describeCollection({ skipped, shortened }) {
+  const files = skipped.map((s) => `${s.path} ${s.reason}`).join(', ') || 'none';
+  const ends = shortened.length > 0 ? `; only the end of: ${shortened.join(', ')}` : '';
+  return `logs.collect: time zone ${describeTimeZone()}; skipped: ${files}${ends}`;
+}
 
 /**
  * @param {object} opts
@@ -32,13 +41,11 @@ const withoutHome = (path) => String(path).split(homedir()).join('%USERPROFILE%'
  * @param {object} opts.timings
  * @param {object} opts.sim
  * @param {((msg: string) => void) & { file: string }} opts.log
- * @param {string} opts.deviceId      the one the command was claimed with
- * @param {{ version: string, installPath: string, build?: string }} opts.app
  * @param {string} opts.scannerSerial
  * @param {() => boolean} opts.isUploadingScans  ScanPro is sending a scan right now
  * @param {(step: string) => Promise<void>} opts.reached
  */
-export function createLogsCollect({ api, time, timings, sim, log, deviceId, app, scannerSerial, isUploadingScans, reached }) {
+export function createLogsCollect({ api, time, timings, sim, log, scannerSerial, isUploadingScans, reached }) {
   return {
     async prepare({ entry, signal }) {
       const params = parseCollectParams(entry.params);
@@ -59,58 +66,26 @@ export function createLogsCollect({ api, time, timings, sim, log, deviceId, app,
 
       const dir = join(entry.workDir, 'logs');
       if (!sim.noLogs) writeSampleLogs(dir, { serviceLog: log.file, sizeMb: sim.logSizeMb });
-      const scanner = sim.scanner === 'none' ? undefined : { serialNumber: scannerSerial };
-      const collected = await collectLogs({
+      const { zip, fileCount } = await collectLogs({
         dir,
         params,
         scanner: sim.scanner,
         checkpoint,
-        manifest: (files) => ({
-          bundleId: entry.commandId,
-          kind: 'remote',
-          createdAt: isoWithOffset(startedAt),
-          utcOffsetMinutes: -startedAt.getTimezoneOffset(),
-          app: { name: SCANPRO_NAME, version: app.version, ...(app.build ? { build: app.build } : {}) },
-          ...(scanner ? { scanner } : {}),
-          files,
-        }),
+        // The folder is a made-up one, so the log with the new line in it is copied there again.
+        note: (collection) => {
+          log(describeCollection(collection));
+          copyFileSync(log.file, join(dir, basename(log.file)));
+        },
       });
       await reached('collecting');
       checkpoint();
 
-      const { zip, files, fileCount, missing, truncated } = collected;
-      log(`logs.collect: ${fileCount} files, ${zip.length} bytes, ${missing.length} missing, ${truncated.length} truncated`);
-      const { os } = await buildDevice(deviceId);
-      return {
-        zip,
-        bundle: {
-          registration: {
-            bundleId: entry.commandId,
-            kind: 'remote',
-            occurredAt: isoWithOffset(startedAt),
-            app: { name: SCANPRO_NAME, version: app.version, installPath: withoutHome(app.installPath) },
-            // The service this stands in for runs on Windows only; that is what a development
-            // machine without a value of its own in the contract's list reports.
-            device: { deviceId, os: { platform: os.platform ?? 'windows', version: os.version } },
-            ...(scanner ? { scanner } : {}),
-            file: {
-              name: `Support_${stamp(startedAt)}_${scanner ? scannerSerial : 'NOSERIAL'}_REMOTE.zip`,
-              sizeBytes: zip.length,
-              sha256: createHash('sha256').update(zip).digest('hex'),
-              contentType: 'application/zip',
-              entries: files,
-            },
-          },
-          result: { bundleId: entry.commandId, sizeBytes: zip.length, fileCount, missing, truncated },
-        },
-      };
+      log(`logs.collect: ${fileCount} files, ${zip.length} bytes`);
+      return { zip, fileName: `Support_${stamp(startedAt)}_${sim.scanner === 'none' ? 'NOSERIAL' : scannerSerial}.zip` };
     },
 
-    upload: ({ bundle, zip, signal, confirmRunning, onUploaded }) =>
-      uploadBundle({
-        api, time, timings, log, zip, signal, confirmRunning, onUploaded,
-        registration: bundle.registration,
-        sentAt: () => isoWithOffset(),
-      }),
+    upload: async ({ fileName, zip, signal, onUploaded }) => ({
+      logBundleId: await uploadBundle({ api, time, timings, log, fileName, zip, signal, onUploaded }),
+    }),
   };
 }

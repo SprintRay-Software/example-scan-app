@@ -1,6 +1,6 @@
 // How one execution of a command can end other than well.
 
-// The codes of §9.6, with the `retryable` the table gives each of them.
+// The codes of §9.5, with the `retryable` the table gives each of them.
 const RETRYABLE = Object.freeze({
   E_INTERRUPTED: true,
   E_UPLOAD_FAILED: true,

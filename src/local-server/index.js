@@ -177,6 +177,12 @@ export async function startScanProLocalServer({
   const deviceId = remoteSupport ? (await loadIdentity(telemetry.stateDir ?? remoteStateDir)).deviceId : undefined;
   let remote = null;
 
+  // The version /status reports, simulated updates included.
+  async function reportedVersion() {
+    const status = await service.getStatus();
+    return String((controller ? controller.decorateStatus(status) : status).version ?? '');
+  }
+
   async function startRemote() {
     if (!remoteSupport) return;
     const { baseUrl, apiKey } = remoteSupport.config;
@@ -187,22 +193,14 @@ export async function startScanProLocalServer({
     // The service has other things to do: it stays up whatever keeps this from starting.
     try {
       const { startRemoteSupport } = await import('../remote-support/index.js');
-      const status = await service.getStatus();
-      const version = String((controller ? controller.decorateStatus(status) : status).version ?? '0.0.0');
       remote = await startRemoteSupport({
         ...remoteSupport,
         deviceId,
         stateDir: remoteStateDir,
         log,
         isUploadingScans: () => Boolean(service.isUploadingScans?.()),
-        app: {
-          // The local server ships with ScanPro and carries its version.
-          localServerVersion: version,
-          ...(status.installed ? { scanProVersion: version } : {}),
-          installPath: telemetry.installPath ?? process.cwd(),
-          build: telemetry.build,
-          scannerSerial: telemetry.scanner?.serialNumber,
-        },
+        appVersion: reportedVersion,
+        scannerSerial: telemetry.scanner?.serialNumber,
       });
     } catch (err) {
       log(`remote commands did not start: ${err.message}`);

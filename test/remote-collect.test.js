@@ -5,17 +5,18 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { collectLogs, LIMITS, parseCollectParams } from '../src/remote-support/collect.js';
+import { describeCollection, describeTimeZone } from '../src/remote-support/logs-collect.js';
 import { buildZip, crc32, zipEntry, zipSize } from '../src/remote-support/zip.js';
 import { loadIdentity } from '../src/identity.js';
 import { readZip } from './helpers/fake-remote-server.js';
 
 const KB = 1024;
-const SMALL = { ...LIMITS, zipBytes: 100 * KB, fileBytes: 100 * KB, tailBytes: 20 * KB, dumpBytes: 30 * KB };
+const SMALL = { ...LIMITS, zipBytes: 100 * KB, noteBytes: KB, tailBytes: 20 * KB, dumpBytes: 30 * KB };
 
 function folder(t, files) {
   const dir = mkdtempSync(join(tmpdir(), 'collect-'));
@@ -27,10 +28,18 @@ function folder(t, files) {
   }
   return dir;
 }
-const collect = (dir, over = {}) =>
-  collectLogs({ dir, params: { includeDumps: false, maxAgeDays: 7 }, scanner: 'connected', manifest: (files) => ({ files }), limits: SMALL, ...over });
+// The zip, and what the note was told would not be in it.
+async function collect(dir, over = {}) {
+  let noted;
+  const note = (collection) => {
+    assert.equal(noted, undefined, 'one note');
+    noted = structuredClone(collection);
+  };
+  const made = await collectLogs({ dir, params: { includeDumps: false, maxAgeDays: 7 }, scanner: 'connected', note, limits: SMALL, ...over });
+  return { ...made, ...noted };
+}
 const names = (r) => [...readZip(r.zip).keys()].sort();
-const cut = (r) => r.missing.filter((m) => m.reason === 'SIZE_LIMIT').map((m) => m.path);
+const cut = (r) => r.skipped.filter((m) => m.reason === 'SIZE_LIMIT').map((m) => m.path);
 
 describe('the choice of files', () => {
   test('a whitelist: what no rule names stays out', async (t) => {
@@ -41,12 +50,11 @@ describe('the choice of files', () => {
     });
     mkdirSync(join(dir, 'Scan3D.log')); // a folder is not a log
     const r = await collect(dir);
-    assert.deepEqual(names(r), ['FCPS-1.bin', 'ScanPro.1.log', 'ScanPro.log', 'SprintRayScanService.log', 'fw_msgs', 'manifest.json', 'postproc.log']);
-    assert.deepEqual(r.missing.map((m) => `${m.path} ${m.reason}`), [
+    assert.deepEqual(names(r), ['FCPS-1.bin', 'ScanPro.1.log', 'ScanPro.log', 'SprintRayScanService.log', 'fw_msgs', 'postproc.log']);
+    assert.deepEqual(r.skipped.map((m) => `${m.path} ${m.reason}`), [
       'Scan3D.log NOT_FOUND', 'ai_log.txt NOT_FOUND', 'webcc.log NOT_FOUND', 'install.log NOT_FOUND',
     ]);
-    assert.equal(r.fileCount, 7);
-    assert.equal(r.files.length, 6);
+    assert.equal(r.fileCount, 6);
   });
 
   test('dumps: only when asked for, the three latest, none that is too big', async (t) => {
@@ -58,11 +66,11 @@ describe('the choice of files', () => {
     assert.deepEqual(cut(r), ['two.dmp']);
   });
 
-  test('a file that cannot be read is reported; when none can be read the command fails', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs file permissions' }, async (t) => {
+  test('a file that cannot be read is skipped; when none can be read the command fails', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs file permissions' }, async (t) => {
     const dir = folder(t, { 'ScanPro.log': {}, 'Scan3D.log': {} });
     chmodSync(join(dir, 'Scan3D.log'), 0);
     const r = await collect(dir);
-    assert.deepEqual(r.missing.find((m) => m.path === 'Scan3D.log'), { path: 'Scan3D.log', reason: 'ACCESS_DENIED' });
+    assert.deepEqual(r.skipped.find((m) => m.path === 'Scan3D.log'), { path: 'Scan3D.log', reason: 'ACCESS_DENIED' });
     chmodSync(join(dir, 'ScanPro.log'), 0);
     await assert.rejects(collect(dir), { errorCode: 'E_LOG_READ_FAILED', retryable: true });
   });
@@ -94,7 +102,7 @@ describe('the size limits', () => {
     const r = await collect(dir);
     assert.deepEqual(cut(r), ['ScanPro.2.log']);
     assert.ok(r.zip.length <= SMALL.zipBytes);
-    assert.deepEqual(r.truncated, []);
+    assert.deepEqual(r.shortened, []);
   });
 
   test('then dumps, then the firmware log, then the end of each log is kept', async (t) => {
@@ -104,30 +112,73 @@ describe('the size limits', () => {
     });
     const r = await collect(dir, { params: { includeDumps: true, maxAgeDays: 7 } });
     assert.deepEqual(cut(r), ['ScanPro.1.log', 'old.dmp', 'new.dmp', 'fw_msgs']);
-    assert.deepEqual(r.truncated, [{ path: 'ScanPro.log' }, { path: 'Scan3D.log' }]);
-    assert.equal(readZip(r.zip).get('ScanPro.log').length, 20 * KB);
-    const manifest = JSON.parse(readZip(r.zip).get('manifest.json'));
-    assert.deepEqual(manifest.files, r.files, 'the manifest lists what is really there');
+    assert.deepEqual(r.shortened, ['ScanPro.log', 'Scan3D.log']);
+    assert.ok(readZip(r.zip).get('ScanPro.log').equals(readFileSync(join(dir, 'ScanPro.log')).subarray(50 * KB)), 'the last part of it');
   });
 
-  test('of a log that is too long, the end is read', async (t) => {
-    const content = Buffer.concat([randomBytes(50 * KB), Buffer.alloc(100 * KB, 'e')]);
+  test('only the zip counts: a long log that compresses well stays whole', async (t) => {
+    const content = Buffer.alloc(500 * KB, 'e');
     const r = await collect(folder(t, { 'ScanPro.log': { content } }));
-    assert.deepEqual(r.truncated, [{ path: 'ScanPro.log' }]);
-    assert.ok(readZip(r.zip).get('ScanPro.log').equals(Buffer.alloc(100 * KB, 'e')));
-  });
-
-  test('too many files', async (t) => {
-    const files = { 'ScanPro.log': {} };
-    for (let i = 1; i <= 20; i++) files[`ScanPro.${i}.log`] = { age: i / 10 };
-    const r = await collect(folder(t, files), { limits: { ...SMALL, files: 10 } });
-    assert.equal(r.fileCount, 10);
-    assert.equal(cut(r)[0], 'ScanPro.20.log');
+    assert.deepEqual(r.shortened, []);
+    assert.ok(readZip(r.zip).get('ScanPro.log').equals(content));
   });
 
   test('when nothing helps the command fails for good', async (t) => {
     const dir = folder(t, { 'ScanPro.log': { size: 50 * KB }, 'Scan3D.log': { size: 50 * KB } });
     await assert.rejects(collect(dir, { limits: { ...SMALL, zipBytes: 30 * KB } }), { errorCode: 'E_PACKAGE_TOO_LARGE', retryable: false });
+  });
+});
+
+describe('the note', () => {
+  const line = Buffer.from('what was left out\n');
+
+  test('is written before the packing, so the service log in the zip has it', async (t) => {
+    const dir = folder(t, { 'ScanPro.log': {}, 'SprintRayScanService.log': { content: 'before\n' } });
+    const r = await collect(dir, { note: () => appendFileSync(join(dir, 'SprintRayScanService.log'), line) });
+    assert.equal(readZip(r.zip).get('SprintRayScanService.log').toString(), 'before\nwhat was left out\n');
+    assert.equal(r.fileCount, 2);
+  });
+
+  test('takes a service log it has just created along, and one that was too old', async (t) => {
+    for (const files of [{ 'ScanPro.log': {} }, { 'ScanPro.log': {}, 'SprintRayScanService.log': { age: 30, content: '' } }]) {
+      const dir = folder(t, files);
+      const r = await collect(dir, { note: () => appendFileSync(join(dir, 'SprintRayScanService.log'), line) });
+      assert.ok(readZip(r.zip).get('SprintRayScanService.log').equals(line));
+    }
+  });
+
+  test('fits in when the rest had to be cut, and is at the end that is kept', async (t) => {
+    const dir = folder(t, { 'ScanPro.log': { size: 60 * KB }, 'SprintRayScanService.log': { size: 60 * KB } });
+    let noted;
+    const r = await collect(dir, {
+      note: (collection) => {
+        noted = structuredClone(collection);
+        appendFileSync(join(dir, 'SprintRayScanService.log'), line);
+      },
+    });
+    assert.deepEqual(noted.shortened, ['ScanPro.log', 'SprintRayScanService.log']);
+    const log = readZip(r.zip).get('SprintRayScanService.log');
+    assert.equal(log.length, 20 * KB);
+    assert.ok(log.subarray(-line.length).equals(line));
+    assert.ok(r.zip.length <= SMALL.zipBytes);
+  });
+
+  test('has room even when the rest would only just have fitted', async (t) => {
+    const dir = folder(t, { 'ScanPro.log': { size: 60 * KB }, 'ScanPro.1.log': { size: 39.4 * KB }, 'SprintRayScanService.log': {} });
+    const r = await collect(dir, { note: () => appendFileSync(join(dir, 'SprintRayScanService.log'), randomBytes(800)) });
+    assert.deepEqual(names(r), ['ScanPro.log', 'SprintRayScanService.log']);
+  });
+
+  test('gives the time zone, what was skipped and why, and what was shortened', () => {
+    const skipped = [{ path: 'webcc.log', reason: 'NOT_FOUND' }, { path: 'ScanPro.2.log', reason: 'SIZE_LIMIT' }];
+    assert.match(
+      describeCollection({ skipped, shortened: ['ScanPro.log'] }),
+      /^logs\.collect: time zone UTC[+-]\d\d:\d\d \([^)]+\); skipped: webcc\.log NOT_FOUND, ScanPro\.2\.log SIZE_LIMIT; only the end of: ScanPro\.log$/
+    );
+    assert.match(describeCollection({ skipped: [], shortened: [] }), /; skipped: none$/);
+    for (const [offset, text] of [[-480, 'UTC+08:00'], [0, 'UTC+00:00'], [210, 'UTC-03:30'], [-345, 'UTC+05:45']]) {
+      assert.ok(describeTimeZone({ getTimezoneOffset: () => offset }).startsWith(`${text} (`), text);
+    }
   });
 });
 

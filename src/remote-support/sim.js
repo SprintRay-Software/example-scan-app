@@ -10,8 +10,8 @@ export const STEPS = Object.freeze([
   'claimed', // the journal is written, nothing has been reported
   'running', // the server confirmed the start
   'collecting', // the logs are read, the zip is not written yet
-  'uploading', // the zip is in the object storage, not confirmed
-  'uploaded', // the bundle is confirmed, the result is not reported
+  'uploading', // the zip is in the object storage, the journal does not say so yet
+  'uploaded', // the journal says so, the result is not reported
   'reporting', // the final report is in the journal, not sent
   'reported', // the server has the final report, the journal is still there
 ]);
@@ -20,7 +20,7 @@ export const STEPS = Object.freeze([
 export const NETWORK_MODES = Object.freeze(['up', 'down', 'mqtt-down']);
 
 // The calls whose answer can be lost: the server handles the request, the client never hears.
-export const CALLS = Object.freeze(['claim', 'running', 'renew', 'result', 'credentials', 'register', 'put', 'confirm']);
+export const CALLS = Object.freeze(['claim', 'running', 'renew', 'result', 'credentials', 'link', 'put']);
 
 // `connected`: attached and idle. `busy`: ScanPro is scanning. `none`: no scanner on this computer.
 export const SCANNER_STATES = Object.freeze(['connected', 'busy', 'none']);

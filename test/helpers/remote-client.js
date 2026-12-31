@@ -25,6 +25,9 @@ export async function until(check, what = 'the condition', timeoutMs = 8000) {
   }
 }
 
+/** Why the claims were made, oldest first. Only the client's log says so; the request does not. */
+export const reasons = (client) => client.lines.map((l) => l.match(/claim \((\w+), mqtt/)?.[1]).filter(Boolean);
+
 /** Let this many contract seconds pass. */
 export const pass = (seconds) => new Promise((r) => setTimeout(r, seconds * SECOND_MS));
 
@@ -47,7 +50,8 @@ export async function setup(t, { mqtt = true, server: serverOptions = {}, sim: p
       config: { baseUrl: server.url, apiKey: API_KEY, brand: 'allied-star', timings: { ...DEFAULT_TIMINGS, watchEvery: 1e5, httpTimeout: 50, ...timings } },
       deviceId: DEVICE_ID,
       stateDir: dir,
-      app: { localServerVersion: '1.4.0', scanProVersion: '1.0.46.0', installPath: '/opt/scanpro', scannerSerial: 'CFAA0002' },
+      appVersion: () => '1.0.46.0',
+      scannerSerial: 'CFAA0002',
       sim: applyRemoteSimPatch(defaultRemoteSim(), { ...patch, ...more }),
       log: (line) => lines.push(line),
       testing: {

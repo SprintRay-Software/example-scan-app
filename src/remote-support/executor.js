@@ -29,7 +29,8 @@ const isLost = (answer) => answer.kind === 'refused' && LOST_CODES.has(answer.co
  * @param {string} opts.tempRoot
  * @param {(step: string) => void|Promise<void>} opts.reached  where the simulator crashes or cuts the network
  * @param {Record<string, { prepare: Function, upload: Function }>} opts.handlers  the commands this
- *   version can run. A type that is not a key here is never executed.
+ *   version can run. `prepare` makes the file, `upload` sends it and returns the `result` to report.
+ *   A type that is not a key here is never executed.
  */
 export function createExecutor({ api, journal, time, timings, log, tempRoot, reached, handlers }) {
   const stopping = new AbortController();
@@ -62,9 +63,9 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
   const running = (entry) => ({ leaseId: entry.leaseId, status: 'running' });
 
   // Ask to start. Nothing may be collected before the server says yes, and when it has not said so
-  // by the end of the lease the attempt is given up.
-  async function confirmStart(entry, leaseSeconds, signal) {
-    const deadline = time.now() + leaseSeconds;
+  // in time the attempt is given up: the command goes back into the queue (§4.3).
+  async function confirmStart(entry, signal) {
+    const deadline = time.now() + timings.startWithin;
     for (;;) {
       const answer = await update('running', entry, running(entry), signal);
       if (answer.kind === 'ok') return answer.body;
@@ -73,7 +74,7 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
       const wait =
         answer.kind === 'throttled' ? answer.retryAfter : answer.kind === 'gateway' ? timings.gatewayRetry : timings.startRetry;
       if (time.now() + wait >= deadline) {
-        log(`command ${entry.commandId}: not confirmed within ${leaseSeconds} s, given up`);
+        log(`command ${entry.commandId}: not confirmed within ${timings.startWithin} s, given up`);
         throw new Stopped('lost');
       }
       await time.sleep(wait, signal);
@@ -123,21 +124,13 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
     }
   }
 
-  // The upload of a prepared bundle; shared by the first try and by RESULT_NOT_VERIFIED.
+  // The upload of the prepared file; shared by the first try and by RESULT_NOT_VERIFIED.
   async function upload(entry, signal) {
-    const zip = readFileSync(join(entry.workDir, entry.bundle.registration.file.name));
-    return handlers[entry.type].upload({
-      bundle: entry.bundle,
-      zip,
-      signal,
-      confirmRunning: async () => {
-        const answer = await update('running', entry, running(entry), signal);
-        if (answer.kind === 'disabled') throw new Stopped('disabled');
-        if (isLost(answer) || answer.code === 'COMMAND_NOT_RUNNING') throw new Stopped('lost');
-      },
-      onUploaded: () => reached('uploading'),
-    });
+    const zip = readFileSync(join(entry.workDir, entry.fileName));
+    return handlers[entry.type].upload({ fileName: entry.fileName, zip, signal, onUploaded: () => reached('uploading') });
   }
+
+  const succeeded = (entry, result) => ({ leaseId: entry.leaseId, status: 'succeeded', result });
 
   const failed = (entry, failure) => ({
     leaseId: entry.leaseId,
@@ -194,12 +187,14 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
         }
         askedRunning = false; // that one did not get through; ask again after the wait
       } else if (answer.code === 'RESULT_NOT_VERIFIED') {
-        // The server does not find the bundle: upload it once more, then stop claiming success.
+        // The server does not find the file: upload it once more, which makes a new bundle to report,
+        // then stop claiming success.
         let failure = new CommandFailure('E_UPLOAD_FAILED', 'the log bundle was not found after two uploads');
         if (!uploadedAgain) {
           uploadedAgain = true;
           try {
-            await underLease(entry, (signal) => upload(entry, signal));
+            request = succeeded(entry, await underLease(entry, (signal) => upload(entry, signal)));
+            save();
             continue;
           } catch (err) {
             if (err instanceof Stopped && err.why !== 'timeout') {
@@ -239,33 +234,33 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
     }
   }
 
-  async function execute(entry, leaseSeconds) {
+  async function execute(entry) {
     let finalRequest;
     try {
-      const started = await confirmStart(entry, leaseSeconds, stopping.signal);
+      const started = await confirmStart(entry, stopping.signal);
       entry.phase = 'running';
       journal.write(entry);
       await reached('running');
       if (started.cancelRequested) throw new Stopped('cancelled');
 
       const result = await underLease(entry, async (signal) => {
-        const handler = handlers[entry.type];
-        if (!handler) throw new CommandFailure('E_INVALID_PARAMS', `this version cannot run ${entry.type}`);
+        // Own keys only: `constructor` is a type nobody can run, too.
+        if (!Object.hasOwn(handlers, entry.type)) {
+          throw new CommandFailure('E_INVALID_PARAMS', `this version cannot run ${entry.type}`);
+        }
         mkdirSync(entry.workDir, { recursive: true });
-        const { zip, bundle } = await handler.prepare({ entry, signal });
-        entry.bundle = bundle;
-        writeFileSync(join(entry.workDir, bundle.registration.file.name), zip);
+        const { zip, fileName } = await handlers[entry.type].prepare({ entry, signal });
+        entry.fileName = fileName;
+        writeFileSync(join(entry.workDir, fileName), zip);
         journal.write(entry);
-        const { alreadyReceived } = await upload(entry, signal);
-        // Uploaded by an earlier execution: what it sent is not known here, only that it is there.
-        return alreadyReceived ? { bundleId: entry.commandId } : bundle.result;
+        return upload(entry, signal);
       });
 
       entry.phase = 'uploaded';
       entry.result = result;
       journal.write(entry);
       await reached('uploaded');
-      finalRequest = { leaseId: entry.leaseId, status: 'succeeded', result };
+      finalRequest = succeeded(entry, result);
     } catch (err) {
       if (err instanceof Stopped) {
         log(`command ${entry.commandId}: stopped (${err.why})`);
@@ -311,18 +306,18 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
     /** Execute a command that was just claimed. The journal is written before anything else (§8.1). */
     run(command) {
       const entry = {
-        commandId: command.commandId,
+        commandId: command.id,
         leaseId: command.leaseId,
         type: command.type,
         params: command.params ?? {},
         claimedAt: new Date().toISOString(),
         phase: 'claimed',
-        workDir: join(tempRoot, `${WORK_DIR_PREFIX}${command.commandId}`),
+        workDir: join(tempRoot, `${WORK_DIR_PREFIX}${command.id}`),
       };
       journal.write(entry);
       return track(entry, async () => {
         await reached('claimed');
-        return execute(entry, Number(command.leaseSeconds) > 0 ? Number(command.leaseSeconds) : 60);
+        return execute(entry);
       });
     },
 
@@ -334,7 +329,7 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
       return track(entry, () => {
         if (entry.phase === 'reporting') return report(entry, entry.finalRequest);
         if (entry.phase === 'uploaded') {
-          return report(entry, { leaseId: entry.leaseId, status: 'succeeded', result: entry.result });
+          return report(entry, succeeded(entry, entry.result));
         }
         removeWorkDir(entry);
         return report(entry, interrupted(entry));
