@@ -220,8 +220,8 @@ export function createExecutor({ api, journal, time, timings, log, tempRoot, rea
         save();
         continue;
       } else if (answer.kind === 'refused') {
-        // The request itself is wrong, and will be wrong every time. The contract names no way out;
-        // without one this computer would never claim again. Report a plain failure, then let go.
+        // The request itself is wrong, and will be wrong every time. The contract says to report a
+        // plain failure once and then let go: otherwise this computer would never claim again.
         if (rejected) {
           forget(entry);
           return 'lost';
