@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { fail } from './log.js';
+import { parseTimings } from './remote-support/time.js';
 import { DEFAULT_SCAN_MODE, DEFAULT_SCAN_FILE_TYPES } from './scan-report.js';
 
 const REQUIRED = ['SCANPRO_BASE_URL', 'SCANPRO_API_KEY', 'SCANPRO_CLIENT_ID', 'SCANPRO_CLIENT_SECRET'];
@@ -186,6 +187,28 @@ export function loadOtaSimEnv(env = process.env) {
   if (num('SCANPRO_SCAN_SESSION_DELAY_SEC') !== null) patch.scanSessionDelayMs = num('SCANPRO_SCAN_SESSION_DELAY_SEC') * 1000;
   if (str('SCANPRO_NO_SCAN_SESSION_ROUTE')) patch.noScanSessionRoute = boolEnv(env.SCANPRO_NO_SCAN_SESSION_ROUTE, false);
   return patch;
+}
+
+// The brand segment of the remote-command and log-bundle paths. Not the telemetry brand above: the
+// contract registers this integration's local server under its own name.
+export const DEFAULT_REMOTE_BRAND = 'allied-star';
+
+/**
+ * Settings of the remote-command client (src/remote-support), off unless SCANPRO_REMOTE_COMMANDS
+ * is set. It talks to the gateway every other call goes to, with the same key.
+ *
+ * @param {Record<string, string|undefined>} env
+ * @param {boolean} [enabled]  switched on in another way (a flag)
+ * @returns {{ enabled: boolean, baseUrl: string, apiKey: string, brand: string, timings: object }}
+ */
+export function loadRemoteSupportConfig(env = process.env, enabled = boolEnv(env.SCANPRO_REMOTE_COMMANDS, false)) {
+  return {
+    enabled,
+    baseUrl: normalizeBaseUrl(env.SCANPRO_BASE_URL ?? ''),
+    apiKey: String(env.SCANPRO_API_KEY ?? '').trim(),
+    brand: String(env.SCANPRO_REMOTE_BRAND ?? '').trim() || DEFAULT_REMOTE_BRAND,
+    timings: parseTimings(enabled ? env.SCANPRO_REMOTE_TIMINGS : ''),
+  };
 }
 
 /** Whether the opt-in /scanpro/v1/_sim control route is on. Off unless asked for. */

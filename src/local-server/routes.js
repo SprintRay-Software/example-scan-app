@@ -1,7 +1,7 @@
 // The endpoints of the ScanPro local HTTP service, as specified in ScanPro_Local_HTTP_Server.md §3
 // and, for the app update, ScanPro_OTA_API.md §4:
 //
-//   GET  /scanpro/v1/status         -> { service, installed, running, version }
+//   GET  /scanpro/v1/status         -> { service, installed, running, version[, deviceId] }
 //   POST /scanpro/v1/start          -> { argument: <base64 JSON> } -> { status, started }
 //   POST /scanpro/v1/update         -> { action, target, sessionId, package } -> { action, target, sessionId, phase, fromVersion, toVersion }
 //   GET  /scanpro/v1/update/status  -> { action, target, sessionId, phase, percent, fromVersion, toVersion, startedAt, updatedAt, error }
@@ -20,6 +20,8 @@
 //   GET  /scanpro/v1/_sim/scan-sessions          -> the scan sessions recorded on this machine
 //   POST /scanpro/v1/_sim/scan-sessions          -> { scanSessionId, updatedAt? } record one (e.g. an old one)
 //   DELETE /scanpro/v1/_sim/scan-sessions[/{id}] -> forget one (deleted in ScanPro) or all
+//   GET  /scanpro/v1/_sim/remote-support         -> what the remote-command client is doing
+//   POST /scanpro/v1/_sim/remote-support         -> change its switches (src/remote-support/sim.js)
 //
 // The routes are pure HTTP plumbing: what "installed", "running" and "start" actually mean
 // is supplied by the caller as a `service` object, so the Electron app (where this example
@@ -160,7 +162,7 @@ function readBody(req, limit = MAX_BODY_BYTES) {
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
-async function handleStatus(res, service, ota, cors) {
+async function handleStatus(res, service, ota, deviceId, cors) {
   const base = await service.getStatus();
   // With the OTA simulation on, /status reports what an update left installed and what the
   // simulator switches say about ScanPro — the Scan tab's success check reads `version` here.
@@ -173,6 +175,9 @@ async function handleStatus(res, service, ota, cors) {
       running: Boolean(status.running),
       installed: Boolean(status.installed),
       version: String(status.version ?? ''),
+      // Only with remote commands on (remote-command contract §3.4): the same id as in telemetry
+      // and in the API paths, so that the web app can tell which computer it is talking to.
+      ...(deviceId ? { deviceId } : {}),
     },
     cors
   );
@@ -339,8 +344,26 @@ async function handleScanSessionControl(req, res, sub, scanSessions, cors) {
 
 // The simulator's control route. Off unless the host turns it on (`serve --sim-control`), because a
 // loopback route that changes behaviour is exactly the kind of thing a real service must not have.
-async function handleSimControl(req, res, pathname, control, cors, scanSessions) {
+async function handleSimControl(req, res, pathname, control, cors, scanSessions, remoteSupport) {
   const sub = pathname.slice(`${API_PREFIX}/_sim`.length);
+  if (sub === '/remote-support' && (req.method === 'GET' || req.method === 'POST')) {
+    if (!remoteSupport) {
+      sendError(res, 404, 'NOT_FOUND', 'remote commands are off', cors);
+      return;
+    }
+    if (req.method === 'POST') {
+      const body = await readJsonBody(req, res, cors, 'INVALID_JSON');
+      if (body === undefined) return;
+      try {
+        remoteSupport.patch(body);
+      } catch (err) {
+        sendError(res, 400, 'INVALID_SWITCH', err.message, cors);
+        return;
+      }
+    }
+    sendJson(res, 200, remoteSupport.snapshot(), cors);
+    return;
+  }
   if (sub === '/scan-sessions' || sub.startsWith('/scan-sessions/')) {
     await handleScanSessionControl(req, res, sub.slice('/scan-sessions'.length), scanSessions, cors);
     return;
@@ -387,6 +410,9 @@ async function handleSimControl(req, res, pathname, control, cors, scanSessions)
  *   the /_sim control route's backing; null keeps the route off (the default)
  * @param {object|null} [opts.scanSessions]  the scan-session record (see scan-sessions.js); null =
  *   no GET /scan-sessions/{id}, like a local server released before the rescan contract
+ * @param {string} [opts.deviceId]  reported by /status when set
+ * @param {() => object|null} [opts.getRemoteSupport]  the running remote-command client, for the
+ *   control route (it is replaced with the service on a simulated restart, hence a getter)
  */
 export function createRequestHandler({
   service,
@@ -397,6 +423,8 @@ export function createRequestHandler({
   sim = null,
   control = null,
   scanSessions = null,
+  deviceId,
+  getRemoteSupport = () => null,
 }) {
   return function handleRequest(req, res) {
     // req.url is a path here (an origin-form request target), so any base works.
@@ -432,7 +460,7 @@ export function createRequestHandler({
     log(`${req.method} ${pathname}`);
 
     if (isControl) {
-      handleSimControl(req, res, pathname, control, cors, scanSessions).catch((err) =>
+      handleSimControl(req, res, pathname, control, cors, scanSessions, getRemoteSupport()).catch((err) =>
         sendError(res, 500, 'SIM_CONTROL_ERROR', err.message, cors)
       );
       return;
@@ -465,7 +493,7 @@ export function createRequestHandler({
         sendError(res, 405, 'METHOD_NOT_ALLOWED', 'use GET', { ...cors, Allow: 'GET, OPTIONS' });
         return;
       }
-      handleStatus(res, service, getOta(), cors).catch((err) =>
+      handleStatus(res, service, getOta(), deviceId, cors).catch((err) =>
         sendError(res, 500, 'STATUS_ERROR', err.message, cors)
       );
       return;
