@@ -4,7 +4,7 @@
 .env.*
 !.env.example
 
-# Dependencies (Electron is a devDependency; the CLI stays zero-dependency)
+# Dependencies (Electron for the UI, mqtt for remote commands; the rest of the CLI needs none)
 node_modules
 
 # Packaged builds (electron-builder output)
