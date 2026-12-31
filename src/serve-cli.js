@@ -12,7 +12,14 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-import { loadConfig, loadLocalServerConfig, loadOtaSimEnv, otaSimControlEnabled, packageVersion } from './config.js';
+import {
+  loadConfig,
+  loadLocalServerConfig,
+  loadOtaSimEnv,
+  loadRemoteSupportConfig,
+  otaSimControlEnabled,
+  packageVersion,
+} from './config.js';
 import { fail, info, ok, step } from './log.js';
 import { runFlow } from './core/flow.js';
 import { createConsoleReporter } from './core/console-reporter.js';
@@ -24,6 +31,8 @@ import {
   summarizeArgument,
 } from './local-server/index.js';
 import { DEFAULT_STATE_DIR } from './identity.js';
+import { applyRemoteSimPatch, defaultRemoteSim } from './remote-support/sim.js';
+import { parseTimings } from './remote-support/time.js';
 import { createLaunchTelemetry } from './telemetry.js';
 import { schemeStatus } from './scheme/index.js';
 import { openWithOsHandler, waitForApplication } from './scheme/open.js';
@@ -90,6 +99,31 @@ export const SERVE_USAGE = `Run the ScanPro local HTTP service (loopback only):
                            (default resume: it carries on; fail: E_DOWNLOAD_FAILED)
     --sim-control          mount GET/POST /scanpro/v1/_sim and POST /scanpro/v1/_sim/reset
     --ota-reset            forget every update, package and OTA-installed version at startup
+
+  Remote commands (claim, logs.collect, MQTT — see README "Remote commands"). Off by default:
+    --remote-commands      switch them on (or SCANPRO_REMOTE_COMMANDS=1). Needs SCANPRO_BASE_URL and
+                           SCANPRO_API_KEY. A second one on the same computer needs its own
+                           --state-dir
+    --remote-timings <l>   change the client's waits, as <name>=<seconds>,... (or
+                           SCANPRO_REMOTE_TIMINGS), e.g. sessionExpiry=120,renewAfter=60
+    Simulator switches, NOT part of the contract:
+    --remote-crash-at <step>
+                           kill this process there: claimed | running | collecting | uploading |
+                           uploaded | reporting | reported
+    --remote-network <mode>[:<s>]
+                           down (nothing gets out) | mqtt-down (MQTT is swallowed, HTTPS works);
+                           no seconds = until changed
+    --remote-cut-at <step>[:<s>]
+                           pull the network when that step is reached (default 60 s)
+    --remote-lose-response <call>
+                           lose one answer: claim | running | renew | result | credentials |
+                           register | put | confirm
+    --remote-slow-collect <s>
+                           collecting the logs takes this long
+    --remote-scanner <connected|busy|none>
+                           whether the firmware log can be read (default connected)
+    --remote-log-size <MB> add this much log that does not compress, to reach the size limits
+    --remote-no-logs       there is no log folder
     -h, --help             show this help`;
 
 function parseServeArgs(argv) {
@@ -108,12 +142,21 @@ function parseServeArgs(argv) {
     otaReset: false,
     // OTA simulator switches, as a patch for applySimPatch — on top of the env's.
     sim: {},
+    remoteCommands: false,
+    remoteTimings: null,
+    // The remote-command switches, as a patch for applyRemoteSimPatch.
+    remoteSim: {},
     help: false,
   };
   const number = (flag, value) => {
     const n = Number(value);
     if (value === undefined || !Number.isFinite(n) || n < 0) throw new Error(`${flag} needs a non-negative number`);
     return n;
+  };
+  // <name>[:<seconds>]
+  const timed = (flag, value) => {
+    const [name, seconds] = String(value ?? '').split(':');
+    return { name, seconds: seconds === undefined ? undefined : number(flag, seconds) };
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -144,6 +187,20 @@ function parseServeArgs(argv) {
     else if (a === '--no-scan-session-route') out.sim.noScanSessionRoute = true;
     else if (a === '--allow-http-package') out.sim.allowHttpPackageUrl = true;
     else if (a === '--interrupted-download') out.sim.interruptedDownload = argv[++i];
+    else if (a === '--remote-commands') out.remoteCommands = true;
+    else if (a === '--remote-timings') out.remoteTimings = argv[++i];
+    else if (a === '--remote-crash-at') out.remoteSim.crashAt = argv[++i];
+    else if (a === '--remote-network') {
+      const { name, seconds = null } = timed(a, argv[++i]);
+      Object.assign(out.remoteSim, { network: name, networkSeconds: seconds });
+    } else if (a === '--remote-cut-at') {
+      const { name, seconds = 60 } = timed(a, argv[++i]);
+      Object.assign(out.remoteSim, { cutAt: name, cutSeconds: seconds });
+    } else if (a === '--remote-lose-response') out.remoteSim.loseResponse = argv[++i];
+    else if (a === '--remote-slow-collect') out.remoteSim.slowCollectSeconds = number(a, argv[++i]);
+    else if (a === '--remote-scanner') out.remoteSim.scanner = argv[++i];
+    else if (a === '--remote-log-size') out.remoteSim.logSizeMb = number(a, argv[++i]);
+    else if (a === '--remote-no-logs') out.remoteSim.noLogs = true;
     else if (a === '--scheme') out.scheme = argv[++i];
     else if (a === '--port-start') out.portStart = Number.parseInt(argv[++i], 10);
     else if (a === '--port-end') out.portEnd = Number.parseInt(argv[++i], 10);
@@ -183,6 +240,17 @@ export async function runServeCommand(argv, env = process.env) {
   applySimPatch(sim, args.sim);
   if (args.forceInstalled) sim.scanPro.installed = true;
   const otaStateDir = args.stateDir ?? options.stateDir ?? DEFAULT_STATE_DIR;
+
+  // Remote commands: checked here for the same reason — a missing key or a mistyped switch should
+  // not come up an hour later, in the middle of a test.
+  const remoteConfig = loadRemoteSupportConfig(env, args.remoteCommands || undefined);
+  if (args.remoteTimings !== null) remoteConfig.timings = parseTimings(args.remoteTimings);
+  const remoteOn = remoteConfig.enabled;
+  const remoteSim = applyRemoteSimPatch(defaultRemoteSim(), args.remoteSim);
+  if (remoteOn && !(remoteConfig.baseUrl && remoteConfig.apiKey)) {
+    fail('remote commands need SCANPRO_BASE_URL and SCANPRO_API_KEY (see .env.example)');
+    return 1;
+  }
 
   // --run-flow needs the client credentials up front, so a missing .env fails now rather
   // than in the middle of the first /start.
@@ -224,9 +292,12 @@ export async function runServeCommand(argv, env = process.env) {
   // ScanPro's own state, as this simulator models it. `running` flips once a start succeeds,
   // which is what a caller polling /status after a start would expect to see.
   const state = { installed: args.installed, running: args.running, version: options.reportedVersion };
+  let uploadingScans = false;
 
   const service = {
     getStatus: () => ({ ...state, installed: args.installed && Boolean(handlerPath) }),
+    // A log upload waits for this (remote commands).
+    isUploadingScans: () => uploadingScans,
 
     async start({ argument, decoded }) {
       step(`/start received — ${summarizeArgument(decoded)}`);
@@ -289,12 +360,13 @@ export async function runServeCommand(argv, env = process.env) {
       // this is the launch: stamp it now, and the flow sends it after the token exchange.
       const launchTelemetry = createLaunchTelemetry({
         env,
-        defaults: { appVersion: options.reportedVersion, installPath: SIM_DIR },
+        defaults: { appVersion: options.reportedVersion, installPath: SIM_DIR, ...(remoteOn ? { stateDir: options.stateDir ?? otaStateDir } : {}) },
         log: info,
       });
 
       // The contract says /start blocks until ScanPro is up or has failed. Awaiting the whole
       // flow here reproduces that: the HTTP response lands only once the upload is done.
+      uploadingScans = true;
       try {
         const summary = await runFlow(createConsoleReporter(), {
           config: flowConfig,
@@ -311,6 +383,8 @@ export async function runServeCommand(argv, env = process.env) {
       } catch (err) {
         fail(`flow failed: ${err.message}`);
         return { started: false, errorCode: 'FLOW_ERROR', message: err.message };
+      } finally {
+        uploadingScans = false;
       }
     },
   };
@@ -327,6 +401,7 @@ export async function runServeCommand(argv, env = process.env) {
       // override it. Without the flag, what the last OTA installed is what /status reports.
       resetInstalledVersion: Boolean(args.version),
     },
+    remoteSupport: remoteOn && { config: remoteConfig, sim: remoteSim },
     onRestart: (event) => {
       if (event.type === 'down') step(`OTA: service down for the update — back in ${event.delayMs} ms`);
       else if (event.type === 'up') {
@@ -340,6 +415,12 @@ export async function runServeCommand(argv, env = process.env) {
       `local service did not start — every port in ` +
         `${options.portRangeStart}-${options.portRangeEnd} is taken`
     );
+    return 1;
+  }
+  if (remoteOn && !result.remoteSupport) {
+    // The reason is in the log. The app carries on without; here it is what was asked for.
+    fail('stopping: remote commands were switched on and did not start');
+    await result.close();
     return 1;
   }
 

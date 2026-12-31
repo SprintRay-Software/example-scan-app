@@ -21,7 +21,13 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 
-import { normalizeBaseUrl, loadLocalServerConfig, loadOtaSimEnv, otaSimControlEnabled } from '../src/config.js';
+import {
+  normalizeBaseUrl,
+  loadLocalServerConfig,
+  loadOtaSimEnv,
+  loadRemoteSupportConfig,
+  otaSimControlEnabled,
+} from '../src/config.js';
 import { runFlow, decodeLaunch } from '../src/core/flow.js';
 import { createReporter } from '../src/core/reporter.js';
 import {
@@ -354,9 +360,15 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-app.on('before-quit', () => {
-  localServer?.close().catch(() => {});
+app.on('before-quit', (event) => {
+  const server = localServer;
   localServer = null;
+  const closed = server?.close().catch(() => {});
+  // A remote command that is running gets its few seconds to be handed back; then the app quits.
+  if (server?.remoteSupport) {
+    event.preventDefault();
+    closed.finally(() => app.quit());
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -387,7 +399,10 @@ function localServiceLog(msg) {
   console.log(`[local-server] ${msg}`);
 }
 
+let uploadingScans = false; // a remote log upload waits for this
+
 const scanProService = {
+  isUploadingScans: () => uploadingScans,
   // The example app IS the "installed ScanPro" here; it is running whenever a window exists.
   getStatus: () => ({
     installed: true,
@@ -429,6 +444,13 @@ async function startLocalService() {
     return;
   }
 
+  let remote = { enabled: false };
+  try {
+    remote = loadRemoteSupportConfig({ ...process.env, ...ENV });
+  } catch (err) {
+    localServiceLog(`remote commands stay off: ${err.message}`);
+  }
+
   const result = await startScanProLocalServer({
     service: scanProService,
     options,
@@ -438,6 +460,7 @@ async function startLocalService() {
       stateDir: options.stateDir,
       control: otaSimControlEnabled({ ...process.env, ...ENV }),
     },
+    remoteSupport: remote.enabled && { config: remote },
     // The window stays; only the HTTP service is "replaced" by the simulated update. The server
     // chip follows it down and back up, port change included.
     onRestart: (event) => {
@@ -630,6 +653,7 @@ ipcMain.handle('flow:run', async (event, params) => {
   // the flow as undefined for the .env / built-in fallback to apply, never as ''.
   const scanTypeOverride = (value) => String(value ?? '').trim() || undefined;
 
+  uploadingScans = true;
   try {
     const summary = await runFlow(reporter, {
       config,
@@ -646,5 +670,7 @@ ipcMain.handle('flow:run', async (event, params) => {
   } catch (err) {
     send('fail', { msg: err.message });
     return { ok: false, error: err.message };
+  } finally {
+    uploadingScans = false;
   }
 });

@@ -9,6 +9,10 @@
 // connections, as a dying process would), waits, builds a NEW controller from the state on disk,
 // and listens again — on another port when asked, the way the real service lands elsewhere when
 // its old port was taken meanwhile. The returned object's `port` / `url` follow the restart.
+//
+// With `remoteSupport` it also runs the remote-command client (../remote-support). That client lives
+// and dies with the service: it starts once the port is bound, and closing the service — for good or
+// for an update — stops it first.
 
 import { API_PREFIX, createRequestHandler } from './routes.js';
 import {
@@ -32,11 +36,12 @@ export { defaultSim, applySimPatch, describeSim } from './ota/sim.js';
 export { openScanSessionStore } from './scan-sessions.js';
 
 /** The paths a caller can reach, for logging and for the UI. */
-export function describeEndpoints(baseUrl, { ota = false, control = false, scanSessions = false } = {}) {
+export function describeEndpoints(baseUrl, { ota = false, control = false, scanSessions = false, remoteSupport = false } = {}) {
   const endpoints = [`GET ${baseUrl}${API_PREFIX}/status`, `POST ${baseUrl}${API_PREFIX}/start`];
   if (scanSessions) endpoints.push(`GET ${baseUrl}${API_PREFIX}/scan-sessions/{scanSessionId}`);
   if (ota) endpoints.push(`POST ${baseUrl}${API_PREFIX}/update`, `GET ${baseUrl}${API_PREFIX}/update/status`);
   if (control) endpoints.push(`GET|POST ${baseUrl}${API_PREFIX}/_sim  (simulator control, not in the contract)`);
+  if (control && remoteSupport) endpoints.push(`GET|POST ${baseUrl}${API_PREFIX}/_sim/remote-support  (the same, for remote commands)`);
   return endpoints;
 }
 
@@ -82,6 +87,8 @@ function nextPort(port, start, end) {
  *     control?: boolean (mount the /_sim control route),
  *     resetInstalledVersion?: boolean (forget an OTA-installed version — an explicit --version wins),
  *     emitTelemetry?: function (override, for tests) }
+ * @param {object|false} [opts.remoteSupport]  run the remote-command client:
+ *   { config (see loadRemoteSupportConfig), sim? (switches, see remote-support/sim.js), crash?, testing? }
  * @param {boolean} [opts.scanSessions]  serve GET /scan-sessions/{id} (ScanPro_Rescan_API.md) and
  *   record each launched case.ID under the state dir (default true)
  * @param {(event: { type: 'down'|'up'|'failed', port?: number, url?: string, previousPort?: number, delayMs?: number, error?: Error }) => void} [opts.onRestart]
@@ -96,6 +103,7 @@ export async function startScanProLocalServer({
   log = () => {},
   ota = false,
   scanSessions: serveScanSessions = true,
+  remoteSupport = false,
   onRestart = () => {},
 }) {
   const {
@@ -162,6 +170,51 @@ export async function startScanProLocalServer({
   // The raw-data record lives beside the OTA state: one state dir per simulated machine.
   const scanSessions = serveScanSessions ? openScanSessionStore((ota && ota.stateDir) || stateDir || DEFAULT_STATE_DIR) : null;
 
+  // ---- remote commands ------------------------------------------------------------------------
+  // The identity comes from the directory telemetry takes it from, so all three places — /status,
+  // telemetry, the API path — name this computer alike.
+  const remoteStateDir = (ota && ota.stateDir) || stateDir || DEFAULT_STATE_DIR;
+  const deviceId = remoteSupport ? (await loadIdentity(telemetry.stateDir ?? remoteStateDir)).deviceId : undefined;
+  let remote = null;
+
+  async function startRemote() {
+    if (!remoteSupport) return;
+    const { baseUrl, apiKey } = remoteSupport.config;
+    if (!baseUrl || !apiKey) {
+      log('remote commands are on but SCANPRO_BASE_URL or SCANPRO_API_KEY is not set — not started');
+      return;
+    }
+    // The service has other things to do: it stays up whatever keeps this from starting.
+    try {
+      const { startRemoteSupport } = await import('../remote-support/index.js');
+      const status = await service.getStatus();
+      const version = String((controller ? controller.decorateStatus(status) : status).version ?? '0.0.0');
+      remote = await startRemoteSupport({
+        ...remoteSupport,
+        deviceId,
+        stateDir: remoteStateDir,
+        log,
+        isUploadingScans: () => Boolean(service.isUploadingScans?.()),
+        app: {
+          // The local server ships with ScanPro and carries its version.
+          localServerVersion: version,
+          ...(status.installed ? { scanProVersion: version } : {}),
+          installPath: telemetry.installPath ?? process.cwd(),
+          build: telemetry.build,
+          scannerSerial: telemetry.scanner?.serialNumber,
+        },
+      });
+    } catch (err) {
+      log(`remote commands did not start: ${err.message}`);
+    }
+  }
+
+  async function stopRemote() {
+    const running = remote;
+    remote = null;
+    await running?.stop();
+  }
+
   const requestHandler = createRequestHandler({
     service,
     allowedOrigins,
@@ -171,6 +224,8 @@ export async function startScanProLocalServer({
     sim,
     control: ota && ota.control ? otaApi : null,
     scanSessions,
+    deviceId,
+    getRemoteSupport: () => remote,
   });
 
   let current;
@@ -213,6 +268,7 @@ export async function startScanProLocalServer({
     restarting = (async () => {
       const previousPort = current.port;
       await controller?.dispose();
+      await stopRemote();
       await current.close({ force: true });
       current = null;
       log(`service down for the update (port ${previousPort} closed); back in ${delayMs} ms`);
@@ -241,6 +297,7 @@ export async function startScanProLocalServer({
       }
       log(`service back on ${current.url}${current.port !== previousPort ? ` (was port ${previousPort})` : ''}`);
       onRestart({ type: 'up', port: current.port, url: current.url, previousPort });
+      if (!lifetime.signal.aborted) await startRemote();
     })()
       .catch((err) => {
         if (!lifetime.signal.aborted) log(`OTA restart failed: ${err.message}`);
@@ -251,7 +308,14 @@ export async function startScanProLocalServer({
   };
 
   const endpointsFor = (url) =>
-    describeEndpoints(url, { ota: Boolean(ota), control: Boolean(ota && ota.control), scanSessions: Boolean(scanSessions) });
+    describeEndpoints(url, {
+      ota: Boolean(ota),
+      control: Boolean(ota && ota.control),
+      scanSessions: Boolean(scanSessions),
+      remoteSupport: Boolean(remoteSupport),
+    });
+
+  await startRemote();
 
   return {
     ok: true,
@@ -266,12 +330,17 @@ export async function startScanProLocalServer({
     },
     ota: otaApi,
     scanSessions,
+    /** The running remote-command client, or null. */
+    get remoteSupport() {
+      return remote;
+    },
     /** Resolves once a pending OTA restart (if any) has finished — for tests. */
     whenRestarted: () => restarting ?? Promise.resolve(),
     close: async () => {
       lifetime.abort();
       await controller?.dispose();
       await restarting;
+      await stopRemote();
       await current?.close({ force: true });
       current = null;
     },
