@@ -1,4 +1,4 @@
-// Remote commands: the client side of SprintRay's remote-command contract (v1.1), as the ScanOS
+// Remote commands: the client side of SprintRay's remote-command contract (v1.2), as the ScanOS
 // local server has to implement it. SprintRay support issues a command for this computer; this
 // claims it, runs it, uploads the result and reports.
 //
@@ -56,7 +56,8 @@ async function loadMqtt() {
  * @param {{ baseUrl: string, apiKey: string, brand: string, timings?: object }} opts.config
  * @param {string} opts.deviceId      the same value telemetry and /status report
  * @param {string} opts.stateDir
- * @param {{ localServerVersion: string, scanProVersion?: string, installPath: string, build?: string, scannerSerial?: string }} opts.app
+ * @param {() => string|Promise<string>} opts.appVersion  the `version` /status reports at this moment
+ * @param {string} [opts.scannerSerial]
  * @param {() => boolean} [opts.isUploadingScans]
  * @param {(msg: string) => void} [opts.log]
  * @param {object} [opts.sim]         the switches; shared with whoever keeps changing them
@@ -67,7 +68,8 @@ export async function startRemoteSupport({
   config,
   deviceId,
   stateDir,
-  app,
+  appVersion,
+  scannerSerial,
   isUploadingScans = () => false,
   log: echo = () => {},
   sim = defaultRemoteSim(),
@@ -103,9 +105,8 @@ export async function startRemoteSupport({
     tempRoot: testing.tempRoot ?? tmpdir(),
     handlers: {
       'logs.collect': createLogsCollect({
-        api, time, timings, sim, log, deviceId, reached,
-        app: { version: app.scanProVersion ?? app.localServerVersion, installPath: app.installPath, build: app.build },
-        scannerSerial: app.scannerSerial || exampleSerialNumber(deviceId),
+        api, time, timings, sim, log, reached,
+        scannerSerial: scannerSerial || exampleSerialNumber(deviceId),
         isUploadingScans: () => sim.scanUploading || isUploadingScans(),
       }),
     },
@@ -139,21 +140,12 @@ export async function startRemoteSupport({
   const claims = createClaims({
     time, timings, log,
     isMqttStable: () => link.stable,
-    claim: async (trigger, signal) => {
-      const answer = await api.claim(
-        {
-          localServerVersion: app.localServerVersion.slice(0, 32),
-          ...(app.scanProVersion ? { scanProVersion: app.scanProVersion.slice(0, 32) } : {}),
-          supportedTypes: ['logs.collect'],
-          mqttState: link.state,
-          ...(link.state !== 'connected' && link.error ? { mqttError: link.error.slice(0, 64) } : {}),
-          trigger,
-        },
-        { signal }
-      );
+    describeMqtt: () => (link.state !== 'connected' && link.error ? `${link.state}: ${link.error}` : link.state),
+    claim: async (signal) => {
+      const answer = await api.claim({ appVersion: await appVersion() }, { signal });
       // The ids end up in paths and URLs. One that is not an id is a broken answer.
       const command = answer.kind === 'ok' ? answer.body.command : null;
-      if (command && !(GUID.test(command.commandId) && GUID.test(command.leaseId))) return { kind: 'server', status: 'unusable' };
+      if (command && !(GUID.test(command.id) && GUID.test(command.leaseId))) return { kind: 'server', status: 'unusable' };
       return answer;
     },
     onCommand: (command) => finish(() => executor.run(command)),

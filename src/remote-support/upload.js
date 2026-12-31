@@ -1,13 +1,11 @@
-// The three steps of a log bundle that belongs to a command (§9.4): register, PUT, confirm.
-//
-// `bundleId` is the command's id, so however often a command runs there is one bundle, and
-// registering again simply replaces what is known about the file.
+// The upload of a log bundle (§4.6, §9.4): get a link, PUT the zip, done. There is nothing to
+// confirm; the server looks for the file when the command is reported as succeeded.
 
 import { describeAnswer } from './api.js';
 import { CommandFailure, Stopped } from './errors.js';
 
 const ATTEMPTS = 5; // of one step, when the network or the server fails
-const ROUNDS = 2; // from step 1; "the whole round at most once more"
+const LINKS = 2; // the storage refuses a link that has expired; a new one is worth one more try
 
 /**
  * @param {object} opts
@@ -15,20 +13,13 @@ const ROUNDS = 2; // from step 1; "the whole round at most once more"
  * @param {object} opts.time
  * @param {object} opts.timings
  * @param {(msg: string) => void} opts.log
- * @param {object} opts.registration   body of step 1 without `sentAt`
- * @param {() => string} opts.sentAt
+ * @param {string} opts.fileName
  * @param {Buffer} opts.zip
  * @param {AbortSignal} opts.signal
- * @param {() => Promise<void>} opts.confirmRunning  report `running` again; throws Stopped when the
- *   command is not ours any more
- * @param {() => Promise<void>} [opts.onUploaded]  the zip is stored, not yet confirmed
- * @returns {Promise<{ alreadyReceived: boolean }>}
+ * @param {() => Promise<void>} [opts.onUploaded]  the zip is stored, nobody has been told yet
+ * @returns {Promise<string>}  the id of the bundle
  */
-export async function uploadBundle({
-  api, time, timings, log, registration, sentAt, zip, signal, confirmRunning, onUploaded = async () => {},
-}) {
-  const { bundleId } = registration;
-
+export async function uploadBundle({ api, time, timings, log, fileName, zip, signal, onUploaded = async () => {} }) {
   // One step, repeated while the fault is not the request's. Being told to slow down is not a failure.
   async function step(name, call) {
     for (let failures = 0; ; ) {
@@ -48,38 +39,22 @@ export async function uploadBundle({
     }
   }
 
-  let last = '';
-  let askedRunning = false;
-  for (let round = 1; round <= ROUNDS; round++) {
-    let registered = await step('register', () => api.registerBundle({ ...registration, sentAt: sentAt() }, { signal }));
-    if (registered.code === 'COMMAND_NOT_RUNNING' && !askedRunning) {
-      askedRunning = true;
-      await confirmRunning();
-      registered = await step('register', () => api.registerBundle({ ...registration, sentAt: sentAt() }, { signal }));
+  for (let links = 1; ; links++) {
+    const link = await step('upload link', () => api.uploadLink(fileName, { signal }));
+    if (link.kind !== 'ok') throw new CommandFailure('E_UPLOAD_FAILED', `the upload link was refused: ${describeAnswer(link)}`);
+    const { id, uploadUrl } = link.body;
+    if (!id || typeof id !== 'string' || typeof uploadUrl !== 'string') {
+      throw new CommandFailure('E_UPLOAD_FAILED', 'the answer holds no id or no uploadUrl');
     }
-    if (registered.kind !== 'ok') {
-      const code = registered.code === 'BUNDLE_TOO_LARGE' ? 'E_PACKAGE_TOO_LARGE' : 'E_UPLOAD_FAILED';
-      throw new CommandFailure(code, `register was refused: ${describeAnswer(registered)}`);
-    }
-    // An earlier execution finished the upload and died before it could say so.
-    if (registered.body.status === 'received') return { alreadyReceived: true };
 
-    const { uploadUrl, uploadHeaders = {} } = registered.body;
-    if (typeof uploadUrl !== 'string') throw new CommandFailure('E_UPLOAD_FAILED', 'register returned no uploadUrl');
-    const put = await step('PUT', () => api.putBundle(uploadUrl, uploadHeaders, zip, { signal }));
-    if (put.kind !== 'ok') {
-      last = `PUT was refused: HTTP ${put.status}${put.expired ? ' (link expired)' : ''}`;
-      if (put.expired) continue;
-      throw new CommandFailure('E_UPLOAD_FAILED', last);
+    const put = await step('PUT', () => api.putBundle(uploadUrl, zip, { signal }));
+    if (put.kind === 'ok') {
+      log(`log bundle: ${id} is stored`);
+      await onUploaded();
+      return id;
     }
-    await onUploaded();
-
-    const confirmed = await step('confirm', () => api.confirmBundle(bundleId, { signal }));
-    if (confirmed.kind === 'ok' && confirmed.body.status === 'received') return { alreadyReceived: false };
-    last = confirmed.kind === 'ok' ? `confirm returned status ${confirmed.body.status}` : `confirm was refused: ${describeAnswer(confirmed)}`;
-    // The server does not have the file, or not the one that was announced: start over.
-    const again = confirmed.kind === 'ok' || ['BUNDLE_NOT_FOUND', 'OBJECT_NOT_FOUND', 'SIZE_MISMATCH'].includes(confirmed.code);
-    if (!again) break;
+    if (put.status !== 403 || links === LINKS) {
+      throw new CommandFailure('E_UPLOAD_FAILED', `PUT was refused: HTTP ${put.status}`);
+    }
   }
-  throw new CommandFailure('E_UPLOAD_FAILED', last);
 }

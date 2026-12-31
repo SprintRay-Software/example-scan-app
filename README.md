@@ -1400,7 +1400,7 @@ SprintRay support can ask one computer for something without anybody at the chai
 local server's logs. The local server **claims** the command over HTTPS, runs it, uploads the result
 and reports. **MQTT only says that there is a command**; polling finds it as well, so everything
 works where MQTT is blocked, only later. This example plays the client side of SprintRay's
-remote-command contract (v1.1), which SprintRay hands to the vendors it concerns. Use it as the
+remote-command contract (v1.2), which SprintRay hands to the vendors it concerns. Use it as the
 reference for your own implementation, and to see what a server in trouble does to it.
 
 **Off by default.** Without the switch nothing below runs, nothing is sent, and `/status` answers as
@@ -1417,7 +1417,7 @@ error when one of them is missing. The desktop app reads the same settings from 
 | Setting | |
 |---|---|
 | `SCANPRO_REMOTE_COMMANDS` | `1` switches remote commands on |
-| `SCANPRO_REMOTE_BRAND` | your local server's segment of the remote-command and log-bundle paths (default `allied-star`). Not the telemetry brand |
+| `SCANPRO_REMOTE_BRAND` | your local server's segment of the remote-command paths (default `allied-star`). Not the telemetry brand |
 | `SCANPRO_REMOTE_TIMINGS` | changes the client's waits, as `name=seconds,name=seconds`; the names and the contract's values are in [`src/remote-support/time.js`](./src/remote-support/time.js). `sessionExpiry` and `renewAfter` override what the server sends, so that a lost session or a credential renewal can be tested in minutes |
 
 ### What it does
@@ -1428,15 +1428,20 @@ error when one of them is missing. The desktop app reads the same settings from 
    and removes it once the server has the final report. A process that was killed finds it at the
    next start: a finished upload is reported as it is, anything earlier is reported as
    `E_INTERRUPTED` and claimed again. Nothing runs twice under one lease.
-3. **Runs `logs.collect`**: reads the logs, trims them to the size limits, writes the zip, registers
-   the bundle, uploads it and confirms it. The lease is renewed every 60 s meanwhile; losing it, or a
-   cancelled command, stops the work and removes the temporary files.
+3. **Runs `logs.collect`**: reads the logs, trims them to the size limit, writes one line with the time
+   zone and the skipped files into its own log, packs the zip, gets an upload link and sends the zip
+   there. The report names the bundle by the id that came with the link; there is nothing to confirm.
+   The lease is renewed every 60 s meanwhile; losing it, or a cancelled command, stops the work and
+   removes the temporary files. A command of a type it does not know is reported as `failed` with
+   `E_INVALID_PARAMS`.
 4. **Holds one MQTT 5 connection** (TLS 1.2+, port 443 with ALPN): persistent session, one `SUBSCRIBE`
    per session, credentials renewed before they run out, reconnects with a growing, random wait.
 
 The logs are this service's own (`<state dir>/remote-support/SprintRayScanService.log`) plus
 **made-up** ScanPro and firmware logs. No file of yours is read, and no scan or patient data is in
-the bundle. The API key, the MQTT user name and the query of the upload URL are never logged.
+the bundle. The API key, the MQTT user name and the query of the upload URL are never logged. Why a
+claim was made and how MQTT was doing is written to that log, not sent: the request carries only the
+`version` of `/status`, as `appVersion`.
 
 `GET /scanpro/v1/status` gets one more field while remote commands are on, the `deviceId`
 [telemetry](#what-identifies-the-machine) reports and the API paths carry:
@@ -1457,13 +1462,13 @@ where the contract says what must happen next.
 | Flag | Effect |
 |---|---|
 | `--remote-timings <list>` | the same as `SCANPRO_REMOTE_TIMINGS` |
-| `--remote-crash-at <step>` | kill this process at a step: `claimed`, `running`, `collecting`, `uploading` (the zip is stored, not confirmed), `uploaded` (confirmed, not reported), `reporting`, `reported` |
+| `--remote-crash-at <step>` | kill this process at a step: `claimed`, `running`, `collecting`, `uploading` (the zip is stored, the journal does not say so yet), `uploaded` (it does, nothing is reported), `reporting`, `reported` |
 | `--remote-network <mode>[:<s>]` | `down`: nothing gets out, and open connections stay open and silent, like a pulled cable. `mqtt-down`: only MQTT is swallowed, like a firewall. Without seconds, until changed |
 | `--remote-cut-at <step>[:<s>]` | pull the network when that step is reached (default 60 s) |
-| `--remote-lose-response <call>` | the server handles one request and the answer is lost: `claim`, `running`, `renew`, `result`, `credentials`, `register`, `put`, `confirm` |
+| `--remote-lose-response <call>` | the server handles one request and the answer is lost: `claim`, `running`, `renew`, `result`, `credentials`, `link` (the upload link), `put` |
 | `--remote-slow-collect <s>` | collecting takes this long: time to cancel, or to pull the plug |
-| `--remote-scanner <connected\|busy\|none>` | `none` reports the firmware log as missing; `busy` reports it as busy |
-| `--remote-log-size <MB>` | add log that does not compress, to reach the size limits |
+| `--remote-scanner <connected\|busy\|none>` | `none` and `busy` skip the firmware log, each with its own reason |
+| `--remote-log-size <MB>` | add log that does not compress, to reach the size limit |
 | `--remote-no-logs` | there is no log folder |
 
 With `--sim-control` they can be changed while it runs, and the client can be watched:
@@ -1482,7 +1487,8 @@ fifty times faster, kills and restarts included.
 ### Where this goes beyond the contract
 
 - **The switches, the timings and `/_sim/remote-support`** exist only here.
-- **Not simulated**: the lower priority of the collecting thread, and the system's proxy settings.
+- **Not simulated**: the lower priority of the collecting thread, the system's proxy settings, and the
+  uploads without a command, after a crash or a normal exit. Those use the same upload link.
 
 ## Exit codes
 

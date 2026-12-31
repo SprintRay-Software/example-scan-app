@@ -1,8 +1,8 @@
 // Every wait of the remote-command contract, and the clock they are measured with.
 //
 // All durations in this folder are in SECONDS, the unit the contract uses. Values the server sends
-// (`leaseSeconds`, `schedule`, `renewAfterSeconds`, …) are not in this table: they come with each
-// response. What is here is the client's own half of the contract's parameter table (§12).
+// (`schedule`, `renewAfterSeconds`, …) are not in this table: they come with each response. What is
+// here is the client's own half of the contract's parameter table (§12).
 
 export const DEFAULT_TIMINGS = Object.freeze({
   // HTTP
@@ -13,6 +13,7 @@ export const DEFAULT_TIMINGS = Object.freeze({
   // claim
   claimMinInterval: 5,
   // one command
+  startWithin: 60, // from the claim to the confirmed start; after that the command goes back
   startRetry: 5,
   renewEvery: 60,
   renewRetry: 15,

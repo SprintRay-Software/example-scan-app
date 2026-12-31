@@ -1,4 +1,4 @@
-// The HTTP side of the contract: the three device routes (§4) and the log-bundle routes (§9.4).
+// The HTTP side of the contract: the four device routes (§4) and the upload to the storage (§4.6).
 //
 // Nothing here throws for a bad answer and nothing here retries. Every call resolves to one
 // `answer` whose `kind` says which row of the contract's error table (§10) applies, and the caller
@@ -45,7 +45,6 @@ export function errorName(err) {
  */
 export function createApi({ baseUrl, apiKey, brand, deviceId, network, time, timings }) {
   const device = `/remote-support/${brand}/devices/${deviceId}`;
-  const bundles = `/telemetry/${brand}/log-bundles`;
 
   // One request with its own timeout. `signal` stops it early; then the reason is thrown, because
   // whoever aborted is not interested in an answer.
@@ -100,20 +99,19 @@ export function createApi({ baseUrl, apiKey, brand, deviceId, network, time, tim
     update: (call, commandId, payload, options) => json(call, 'PATCH', `${device}/commands/${commandId}`, payload, options),
     mqttCredentials: (options) => json('credentials', 'POST', `${device}/mqtt-credentials`, {}, options),
 
-    registerBundle: (payload, options) => json('register', 'POST', bundles, payload, options),
-    confirmBundle: (bundleId, options) => json('confirm', 'PATCH', `${bundles}/${bundleId}`, { status: 'uploaded' }, options),
+    /** A new bundle: its id and a link to PUT the zip to. Every call makes another one. */
+    uploadLink: (fileName, options) => json('link', 'POST', `${device}/log-bundles`, { fileName }, options),
 
     /**
-     * PUT the zip. The URL carries its own authorisation: exactly the headers the server listed go
-     * with it, and no key. `text` is the storage's XML, which holds the reason of a refusal.
+     * PUT the zip. The URL carries its own authorisation, which covers the content type: no other
+     * header goes with it, and no key.
      */
-    async putBundle(uploadUrl, uploadHeaders, bytes, { signal } = {}) {
+    async putBundle(uploadUrl, bytes, { signal } = {}) {
       const timeout = 30 + 5 * Math.ceil(bytes.length / (1024 * 1024));
-      const res = await send('put', 'PUT', uploadUrl, { headers: uploadHeaders, body: bytes, signal, timeout });
+      const res = await send('put', 'PUT', uploadUrl, { headers: { 'Content-Type': 'application/zip' }, body: bytes, signal, timeout });
       if (res.error) return { kind: 'network', error: res.error };
-      if (res.status === 200 || res.status === 204) return { kind: 'ok', status: res.status };
-      if (res.status >= 500) return { kind: 'server', status: res.status };
-      return { kind: 'refused', status: res.status, expired: /expired/i.test(res.text) };
+      if (res.status === 200) return { kind: 'ok', status: res.status };
+      return { kind: res.status >= 500 ? 'server' : 'refused', status: res.status };
     },
   };
 }

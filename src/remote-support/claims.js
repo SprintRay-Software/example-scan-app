@@ -27,14 +27,15 @@ export function mergeSchedule(current, received) {
  * @param {object} opts.time
  * @param {object} opts.timings
  * @param {(msg: string) => void} opts.log
- * @param {(trigger: string, signal: AbortSignal) => Promise<object>} opts.claim  the request; an api.js answer
+ * @param {(signal: AbortSignal) => Promise<object>} opts.claim  the request; an api.js answer
  * @param {() => boolean} opts.isMqttStable
+ * @param {() => string} opts.describeMqtt   for the log line of a claim
  * @param {(command: object) => Promise<string>} opts.onCommand   run it; resolves to the executor's word
  * @param {(answered: boolean) => void} opts.onSettled            after every claim, before its command
  *   runs; false when it failed
  * @param {() => void} opts.onDeviceDisabled
  */
-export function createClaims({ time, timings, log, claim, isMqttStable, onCommand, onSettled, onDeviceDisabled }) {
+export function createClaims({ time, timings, log, claim, isMqttStable, describeMqtt, onCommand, onSettled, onDeviceDisabled }) {
   let schedule = { ...DEFAULT_SCHEDULE };
   let wanted = null; // a reason to claim now
   let retry = null; // { at, trigger } after a failure
@@ -99,17 +100,19 @@ export function createClaims({ time, timings, log, claim, isMqttStable, onComman
     lastAt = time.now();
     jitter = time.between(0.9, 1.1);
 
+    // Why this claim is made, and how MQTT is doing, is for the log only: the request does not say (§13).
+    const why = `${trigger}, mqtt ${describeMqtt()}`;
     let answer;
     try {
-      answer = await claim(trigger, stopping.signal);
+      answer = await claim(stopping.signal);
     } catch {
       return; // the service is stopping
     } finally {
       inFlight = false;
     }
     const command = answer.kind === 'ok' ? answer.body.command : null;
-    last = { trigger, answer: describeAnswer(answer), commandId: command?.commandId ?? null, at: new Date().toISOString() };
-    log(`claim (${trigger}) -> ${describeAnswer(answer)}${answer.kind === 'ok' ? `, command ${command ? command.commandId : 'null'}` : ''}`);
+    last = { trigger, answer: describeAnswer(answer), commandId: command?.id ?? null, at: new Date().toISOString() };
+    log(`claim (${why}) -> ${describeAnswer(answer)}${answer.kind === 'ok' ? `, command ${command ? command.id : 'null'}` : ''}`);
 
     if (answer.kind === 'ok') {
       failures = 0;

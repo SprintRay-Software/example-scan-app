@@ -12,8 +12,7 @@ import { buildZip, zipEntry, zipSize } from './zip.js';
 const MIB = 1024 * 1024;
 export const LIMITS = Object.freeze({
   zipBytes: 50 * MIB,
-  files: 200,
-  fileBytes: 50 * MIB, // of one log: only the end of a longer one is read
+  noteBytes: 64 * 1024, // of those, kept free for what the service log gains while this runs
   tailBytes: 10 * MIB, // what is left of each log when nothing else can be dropped
   dumps: 3,
   dumpBytes: 20 * MIB,
@@ -42,22 +41,21 @@ function readErrorReason(err) {
   return 'READ_FAILED';
 }
 
-// Read at most the last `limit` bytes. The size is taken once: a log that is being written to while
-// it is read ends where it ended when it was opened. (On Windows Node opens files with all three
-// share flags, so a running ScanPro is not in the way.)
-async function readTail(file, limit) {
+// The size is taken once: a log that is being written to while it is read ends where it ended when
+// it was opened. (On Windows Node opens files with all three share flags, so a running ScanPro is not
+// in the way.)
+async function readLog(file) {
   const handle = await open(file, 'r');
   try {
     const { size, mtime } = await handle.stat();
-    const length = Math.min(size, limit);
-    const bytes = Buffer.alloc(length);
+    const bytes = Buffer.alloc(size);
     let done = 0;
-    while (done < length) {
-      const { bytesRead } = await handle.read(bytes, done, length - done, size - length + done);
+    while (done < size) {
+      const { bytesRead } = await handle.read(bytes, done, size - done, done);
       if (bytesRead === 0) break;
       done += bytesRead;
     }
-    return { bytes: bytes.subarray(0, done), size, mtime };
+    return { bytes: bytes.subarray(0, done), mtime };
   } finally {
     await handle.close();
   }
@@ -66,19 +64,21 @@ async function readTail(file, limit) {
 /**
  * Collect the logs of `dir` into one zip.
  *
+ * `note` is told what will not be in it, and writes that into the service log. It is called once, when
+ * the choice is final, and the service log is read after it: that line has to be in the zip.
+ *
  * @param {object} opts
  * @param {string} opts.dir
  * @param {{ includeDumps: boolean, maxAgeDays: number }} opts.params
  * @param {'connected'|'busy'|'none'} opts.scanner
- * @param {(files: Array<{ path: string, sizeBytes: number }>) => object} opts.manifest  builds manifest.json
+ * @param {(collection: { skipped: Array<{ path: string, reason: string }>, shortened: string[] }) => void|Promise<void>} [opts.note]
  * @param {() => void} [opts.checkpoint]  called between files; throws to stop
  * @param {typeof LIMITS} [opts.limits]
- * @returns {Promise<{ zip: Buffer, fileCount: number, files: Array<{ path: string, sizeBytes: number }>,
- *   missing: Array<{ path: string, reason: string }>, truncated: Array<{ path: string }> }>}
+ * @returns {Promise<{ zip: Buffer, fileCount: number }>}
  */
-export async function collectLogs({ dir, params, scanner, manifest, checkpoint = () => {}, limits = LIMITS }) {
-  const missing = [];
-  const truncated = new Map();
+export async function collectLogs({ dir, params, scanner, note = () => {}, checkpoint = () => {}, limits = LIMITS }) {
+  const skipped = [];
+  const shortened = [];
   const picked = [];
   let logsSeen = 0;
 
@@ -94,24 +94,23 @@ export async function collectLogs({ dir, params, scanner, manifest, checkpoint =
   const oldest = Date.now() - params.maxAgeDays * 24 * 60 * 60 * 1000;
   const isRecent = (file) => file.mtime.getTime() >= oldest;
 
-  // Read one file and keep it if `accept` agrees. Unreadable is a line in `missing`, never the end.
-  async function pick(path, role, { accept = () => true, limit = limits.fileBytes, isLog = true } = {}) {
+  // Read one file and keep it if `accept` agrees. One that cannot be read is skipped, never the end.
+  async function pick(path, role, { accept = () => true, isLog = true } = {}) {
     checkpoint();
     if (!names.has(path)) {
-      missing.push({ path, reason: 'NOT_FOUND' });
+      skipped.push({ path, reason: 'NOT_FOUND' });
       return;
     }
     let file;
     try {
-      file = await readTail(join(dir, path), limit);
+      file = await readLog(join(dir, path));
     } catch (err) {
       if (isLog) logsSeen += 1;
-      missing.push({ path, reason: readErrorReason(err) });
+      skipped.push({ path, reason: readErrorReason(err) });
       return;
     }
     if (!accept(file)) return;
     if (isLog) logsSeen += 1;
-    if (file.size > file.bytes.length) truncated.set(path, { path });
     picked.push({ path, role, isLog, bytes: file.bytes, mtime: file.mtime });
   }
 
@@ -122,7 +121,7 @@ export async function collectLogs({ dir, params, scanner, manifest, checkpoint =
 
   // The firmware log is read over the scanner's connection, which a running scan needs for itself.
   if (scanner === 'connected') await pick('fw_msgs', 'firmware');
-  else missing.push({ path: 'fw_msgs', reason: scanner === 'busy' ? 'SCANNER_BUSY' : 'SCANNER_NOT_CONNECTED' });
+  else skipped.push({ path: 'fw_msgs', reason: scanner === 'busy' ? 'SCANNER_BUSY' : 'SCANNER_NOT_CONNECTED' });
 
   if (params.includeDumps) {
     const dumps = [];
@@ -133,12 +132,12 @@ export async function collectLogs({ dir, params, scanner, manifest, checkpoint =
         const { size, mtime } = await handle.stat().finally(() => handle.close());
         if (isRecent({ mtime })) dumps.push({ name, size, mtime });
       } catch (err) {
-        missing.push({ path: name, reason: readErrorReason(err) });
+        skipped.push({ path: name, reason: readErrorReason(err) });
       }
     }
     dumps.sort((a, b) => b.mtime - a.mtime);
     for (const dump of dumps.slice(0, limits.dumps)) {
-      if (dump.size > limits.dumpBytes) missing.push({ path: dump.name, reason: 'SIZE_LIMIT' });
+      if (dump.size > limits.dumpBytes) skipped.push({ path: dump.name, reason: 'SIZE_LIMIT' });
       else await pick(dump.name, 'dump', { isLog: false });
     }
   }
@@ -154,46 +153,34 @@ export async function collectLogs({ dir, params, scanner, manifest, checkpoint =
     entries.push({ ...(await zipEntry(file.path, file.bytes, file.mtime)), file });
   }
 
-  // manifest.json lists the final set, so it is made last — and is part of what has to fit.
-  const describe = () => entries.map((e) => ({ path: e.path, sizeBytes: e.size }));
-  const withManifest = async () => [
-    ...entries,
-    await zipEntry('manifest.json', Buffer.from(JSON.stringify(manifest(describe()), null, 2))),
-  ];
-  let all = await withManifest();
-  const fits = () => zipSize(all) <= limits.zipBytes && all.length <= limits.files;
+  const fits = (limit = limits.zipBytes - limits.noteBytes) => zipSize(entries) <= limit;
+  const tail = (bytes) => bytes.subarray(Math.max(0, bytes.length - limits.tailBytes));
 
-  const drop = async (role) => {
-    const candidates = entries.filter((e) => e.file.role === role).sort((a, b) => a.file.mtime - b.file.mtime);
-    for (const entry of candidates) {
-      if (fits()) return;
-      entries = entries.filter((e) => e !== entry);
-      truncated.delete(entry.path);
-      missing.push({ path: entry.path, reason: 'SIZE_LIMIT' });
-      all = await withManifest();
-    }
-  };
   for (const role of ['rotated', 'dump', 'firmware']) {
-    checkpoint();
-    await drop(role);
+    for (const entry of entries.filter((e) => e.file.role === role).sort((a, b) => a.file.mtime - b.file.mtime)) {
+      if (fits()) break;
+      entries = entries.filter((e) => e !== entry);
+      skipped.push({ path: entry.path, reason: 'SIZE_LIMIT' });
+    }
   }
   if (!fits()) {
-    for (const [i, entry] of entries.entries()) {
+    for (const [i, { path, file }] of entries.entries()) {
       checkpoint();
-      if (entry.file.role !== 'log' || entry.file.bytes.length <= limits.tailBytes) continue;
-      const bytes = entry.file.bytes.subarray(entry.file.bytes.length - limits.tailBytes);
-      entries[i] = { ...(await zipEntry(entry.path, bytes, entry.file.mtime)), file: entry.file };
-      truncated.set(entry.path, { path: entry.path });
+      if (file.role !== 'log' || file.bytes.length <= limits.tailBytes) continue;
+      entries[i] = { ...(await zipEntry(path, tail(file.bytes), file.mtime)), file };
+      shortened.push(path);
     }
-    all = await withManifest();
   }
-  if (!fits()) throw new CommandFailure('E_PACKAGE_TOO_LARGE', `still ${zipSize(all)} bytes after everything was cut`);
+  const tooLarge = () => new CommandFailure('E_PACKAGE_TOO_LARGE', `still ${zipSize(entries)} bytes after everything was cut`);
+  if (!fits()) throw tooLarge();
 
-  return {
-    zip: buildZip(all),
-    fileCount: all.length,
-    files: describe(), // the list in manifest.json, which does not name itself
-    missing,
-    truncated: [...truncated.values()],
-  };
+  await note({ skipped, shortened });
+  const latest = await readLog(join(dir, SERVICE_LOG)).catch(() => null); // unreadable: it was skipped above
+  if (latest && isRecent(latest)) {
+    const bytes = shortened.includes(SERVICE_LOG) ? tail(latest.bytes) : latest.bytes;
+    entries = [...entries.filter((e) => e.path !== SERVICE_LOG), await zipEntry(SERVICE_LOG, bytes, latest.mtime)];
+  }
+  if (!fits(limits.zipBytes)) throw tooLarge();
+
+  return { zip: buildZip(entries), fileCount: entries.length };
 }

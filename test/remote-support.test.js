@@ -9,8 +9,8 @@ import { basename, join } from 'node:path';
 import { parseRetryAfter } from '../src/remote-support/api.js';
 import { createClaims, mergeSchedule } from '../src/remote-support/claims.js';
 import { createTime, DEFAULT_TIMINGS, failureDelay, parseTimings } from '../src/remote-support/time.js';
-import { API_KEY, USERNAME, readZip, sha256 } from './helpers/fake-remote-server.js';
-import { DEVICE_ID, pass, SECOND_MS, setup, until } from './helpers/remote-client.js';
+import { API_KEY, USERNAME, readZip } from './helpers/fake-remote-server.js';
+import { DEVICE_ID, pass, reasons, SECOND_MS, setup, until } from './helpers/remote-client.js';
 
 const ended = (command) => () => ['succeeded', 'failed', 'cancelled'].includes(command.status);
 const gaps = (calls) => calls.slice(1).map((c, i) => c.at - calls[i].at);
@@ -25,50 +25,38 @@ describe('one command, start to finish', { concurrency: 6 }, () => {
     assert.equal(command.status, 'succeeded');
     // On a busy computer this may take a minute of this fast clock, and then there is a renewal in it.
     const order = server.calls.map((c) => c.call).filter((c) => c !== 'renew');
-    assert.deepEqual(order.slice(order.indexOf('running')).slice(0, 5), ['running', 'register', 'put', 'confirm', 'result']);
+    assert.deepEqual(order.slice(order.indexOf('running')).slice(0, 4), ['running', 'link', 'put', 'result']);
     for (const c of server.calls.filter((x) => x.deviceId)) assert.equal(c.deviceId, DEVICE_ID);
 
-    const first = server.of('claim')[0].body;
-    assert.deepEqual(first, {
-      localServerVersion: '1.4.0', scanProVersion: '1.0.46.0', supportedTypes: ['logs.collect'], mqttState: 'disconnected', trigger: 'startup',
-    });
+    for (const c of server.of('claim')) assert.deepEqual(c.body, { appVersion: '1.0.46.0' });
+    assert.deepEqual(Object.keys(server.of('link')[0].body), ['fileName']);
+    assert.match(server.of('link')[0].body.fileName, /^Support_\d{14}_CFAA0002\.zip$/);
 
-    const { registration, object } = server.bundles.get(command.commandId);
-    assert.equal(registration.bundleId, command.commandId);
-    assert.equal(registration.kind, 'remote');
-    assert.equal(registration.device.deviceId, DEVICE_ID);
-    assert.match(registration.occurredAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
-    assert.match(registration.file.name, /^Support_\d{14}_CFAA0002_REMOTE\.zip$/);
-    assert.equal(registration.file.sizeBytes, object.length);
-    assert.equal(registration.file.sha256, sha256(object));
-
+    const { object } = server.bundleOf(command);
     const files = readZip(object);
-    for (const name of ['ScanPro.log', 'ScanPro.1.log', 'ScanPro.2.log', 'Scan3D.log', 'install.log', 'SprintRayScanService.log', 'fw_msgs', 'calibrationPara.txt', 'manifest.json']) {
+    for (const name of ['ScanPro.log', 'ScanPro.1.log', 'ScanPro.2.log', 'Scan3D.log', 'install.log', 'SprintRayScanService.log', 'fw_msgs', 'calibrationPara.txt']) {
       assert.ok(files.has(name), `${name} is in the bundle`);
     }
     assert.ok(!files.has('ScanPro.3.log'), 'a rotated log older than maxAgeDays stays out');
     assert.ok(!files.has('fw_msgs.0'), 'only the current firmware log');
     assert.equal([...files.keys()].filter((n) => n.endsWith('.dmp')).length, 3, 'the three latest dumps');
     assert.ok(![...files.keys()].some((n) => /\.(evtx|ply|stl|png|mp4)$|journal|token/.test(n)), 'nothing forbidden');
-    const manifest = JSON.parse(files.get('manifest.json'));
-    assert.equal(manifest.kind, 'remote');
-    assert.equal(manifest.bundleId, command.commandId);
-    assert.deepEqual(manifest.files, registration.file.entries);
+    assert.ok(!files.has('manifest.json'));
 
-    const { result } = command.reports[0];
-    assert.equal(result.bundleId, command.commandId);
-    assert.equal(result.sizeBytes, object.length);
-    assert.equal(result.fileCount, files.size);
-    assert.deepEqual(result.missing, [{ path: 'webcc.log', reason: 'NOT_FOUND' }]);
-    assert.deepEqual(result.truncated, []);
+    // What the zip does not hold is said in the service log, in one line that is in the zip itself.
+    const notes = files.get('SprintRayScanService.log').toString().split('\n').filter((l) => l.includes('time zone'));
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /logs\.collect: time zone UTC[+-]\d\d:\d\d \(.+\); skipped: webcc\.log NOT_FOUND$/);
 
-    // The storage gets the listed header and no key; and once it is over nothing is left behind.
+    assert.deepEqual(command.reports, [{ leaseId: command.leaseId, status: 'succeeded', result: { logBundleId: [...server.bundles.keys()][0] } }]);
+
+    // The storage gets the content type and no key; and once it is over nothing is left behind.
     const put = server.of('put')[0].headers;
     assert.equal(put['x-api-key'], undefined);
     assert.equal(put['content-type'], 'application/zip');
     assert.equal(Number(put['content-length']), object.length);
     assert.equal(put['transfer-encoding'], undefined);
-    await until(() => server.of('claim').some((c) => c.body.trigger === 'next'), 'the claim after the command');
+    await until(() => reasons(client).includes('next'), 'the claim after the command');
     assert.equal(journal(), null);
     assert.deepEqual(leftovers(), []);
     assert.equal(client.snapshot().command, null);
@@ -79,7 +67,7 @@ describe('one command, start to finish', { concurrency: 6 }, () => {
     await until(() => client.snapshot().mqtt.state === 'connected', 'MQTT');
     const command = server.issue();
     await until(ended(command), 'the command to end');
-    const zip = Buffer.concat([...readZip(server.bundles.get(command.commandId).object).values()]).toString('latin1');
+    const zip = Buffer.concat([...readZip(server.bundleOf(command).object).values()]).toString('latin1');
     for (const text of [client.lines.join('\n'), readFileSync(client.log.file, 'utf8'), zip]) {
       for (const secret of [API_KEY, USERNAME, 'signature-do-not-log', 'token-do-not-log']) {
         assert.ok(!text.includes(secret), `"${secret}" is nowhere`);
@@ -107,22 +95,45 @@ describe('one command, start to finish', { concurrency: 6 }, () => {
       const { retryable, errorCode } = c.reports[0];
       assert.deepEqual({ retryable, errorCode }, { retryable: false, errorCode: 'E_INVALID_PARAMS' });
     }
-    assert.equal(server.count('register'), 0);
+    assert.equal(server.count('link'), 0);
   });
 
-  test('says what is missing: no scanner, a busy scanner, no logs at all', async (t) => {
+  test('reports a type it does not know as failed, and goes on with the next command', async (t) => {
+    const { server, leftovers } = await setup(t, { mqtt: false });
+    const unknown = ['logs.delete', 'constructor'].map((type) => server.issue({ type }));
+    const known = server.issue();
+    await until(ended(known), 'the command it does know');
+    assert.equal(known.status, 'succeeded');
+    for (const c of unknown) {
+      assert.deepEqual(c.reports, [
+        { leaseId: c.leaseId, status: 'failed', retryable: false, errorCode: 'E_INVALID_PARAMS', errorMessage: `this version cannot run ${c.type}` },
+      ]);
+    }
+    assert.equal(server.count('link'), 1, 'nothing was uploaded for the others');
+    await until(() => leftovers().length === 0, 'the temporary files to be removed');
+  });
+
+  test('says in the log, not in the request, why it claims and how MQTT is doing', async (t) => {
+    const { server, client } = await setup(t, { sim: { network: 'mqtt-down' } });
+    await until(() => client.lines.some((l) => /claim \(poll, mqtt disconnected: tcp_timeout\) -> HTTP 200/.test(l)), 'a poll without MQTT');
+    assert.ok(client.lines.some((l) => l.includes('claim (startup, mqtt disconnected) -> HTTP 200, command null')));
+    client.patch({ network: 'up' });
+    await until(() => client.lines.some((l) => /claim \((resync|poll), mqtt connected\)/.test(l)), 'the claim after the connection');
+    for (const c of server.of('claim')) assert.deepEqual(c.body, { appVersion: '1.0.46.0' });
+  });
+
+  test('says what it skipped: no scanner, a busy scanner, no logs at all', async (t) => {
     const { server, client } = await setup(t, { mqtt: false, sim: { scanner: 'none' } });
+    const note = (command) => readZip(server.bundleOf(command).object).get('SprintRayScanService.log').toString().split('\n').findLast((l) => l.includes('time zone'));
     const none = server.issue();
     await until(ended(none), 'the first');
-    assert.deepEqual(none.reports[0].result.missing.at(-1), { path: 'fw_msgs', reason: 'SCANNER_NOT_CONNECTED' });
-    const { registration } = server.bundles.get(none.commandId);
-    assert.match(registration.file.name, /_NOSERIAL_REMOTE\.zip$/);
-    assert.equal(registration.scanner, undefined);
+    assert.match(note(none), /; skipped: webcc\.log NOT_FOUND, fw_msgs SCANNER_NOT_CONNECTED$/);
+    assert.match(server.bundleOf(none).fileName, /^Support_\d{14}_NOSERIAL\.zip$/);
 
     client.patch({ scanner: 'busy' });
     const busy = server.issue();
     await until(ended(busy), 'the second');
-    assert.deepEqual(busy.reports[0].result.missing.at(-1), { path: 'fw_msgs', reason: 'SCANNER_BUSY' });
+    assert.match(note(busy), /, fw_msgs SCANNER_BUSY$/);
 
     client.patch({ noLogs: true });
     const empty = server.issue();
@@ -136,7 +147,7 @@ describe('one command, start to finish', { concurrency: 6 }, () => {
     const command = server.issue();
     await until(() => command.status === 'running', 'the start');
     await until(() => server.count('renew') >= 1, 'the renewal of the lease meanwhile');
-    assert.equal(server.count('register'), 0);
+    assert.equal(server.count('link'), 0);
     client.patch({ scanUploading: false });
     await until(ended(command), 'the end');
     assert.equal(command.status, 'succeeded');
@@ -144,14 +155,14 @@ describe('one command, start to finish', { concurrency: 6 }, () => {
 });
 
 describe('the lease', { concurrency: 6 }, () => {
-  test('a start that is not confirmed within the lease is given up and claimed again', async (t) => {
+  test('a start that is not confirmed within 60 s is given up and claimed again', async (t) => {
     const { server, client } = await setup(t, { mqtt: false });
     const command = server.issue();
     server.answer('running', ...Array(20).fill((run) => (command.attempt === 1 ? { status: 503, body: {} } : run())));
     await until(() => client.lines.some((l) => l.includes('given up')), 'giving up');
     const tries = server.of('running');
     assert.ok(tries.length >= 5 && tries.length <= 13, `${tries.length} tries, 5 s apart, in 60 s`);
-    assert.equal(server.count('register'), 0, 'nothing is collected before the server says yes');
+    assert.equal(server.count('link'), 0, 'nothing is collected before the server says yes');
     await until(ended(command), 'the second try');
     assert.equal(command.status, 'succeeded');
     assert.equal(command.attempt, 2);
@@ -170,15 +181,15 @@ describe('the lease', { concurrency: 6 }, () => {
   });
 
   test('LEASE_LOST stops the work, reports nothing and claims again', async (t) => {
-    const { server, journal, leftovers } = await setup(t, { mqtt: false, sim: { slowCollectSeconds: 100 } });
+    const { server, client, journal, leftovers } = await setup(t, { mqtt: false, sim: { slowCollectSeconds: 100 } });
     server.answer('renew', () => {
       command.status = 'succeeded'; // somebody else's now
       return server.error(409, 'LEASE_LOST');
     });
     const command = server.issue();
-    await until(() => server.of('claim').some((c) => c.body.trigger === 'next'), 'the next claim');
+    await until(() => reasons(client).includes('next'), 'the next claim');
     assert.equal(server.count('result'), 0);
-    assert.equal(server.count('register'), 0);
+    assert.equal(server.count('link'), 0);
     assert.equal(journal(), null);
     assert.deepEqual(leftovers(), []);
   });
@@ -230,16 +241,36 @@ describe('the final report', { concurrency: 6 }, () => {
     assert.equal(command.starts, 1);
   });
 
-  test('RESULT_NOT_VERIFIED uploads once more', async (t) => {
-    const { server } = await setup(t, { mqtt: false });
-    server.answer('result', () => {
-      server.bundles.delete(command.commandId);
-      return server.error(409, 'RESULT_NOT_VERIFIED');
+  test('RESULT_NOT_VERIFIED uploads once more, from a new link, and reports the new bundle', async (t) => {
+    const { server, journal } = await setup(t, { mqtt: false });
+    let kept;
+    server.answer('result', server.error(409, 'RESULT_NOT_VERIFIED'), () => {
+      kept = journal();
+      return 'reset';
     });
     const command = server.issue();
     await until(ended(command), 'the end');
     assert.equal(command.status, 'succeeded');
+    assert.equal(server.count('link'), 2);
     assert.equal(server.count('put'), 2);
+    const [first, second] = server.bundles.keys();
+    assert.deepEqual(server.of('result').map((c) => c.body.result.logBundleId), [first, second, second]);
+    assert.deepEqual(kept.finalRequest, server.of('result')[1].body, 'a restart would send the new one as well');
+    assert.equal(server.bundles.get(first).fileName, server.bundles.get(second).fileName);
+  });
+
+  test('RESULT_NOT_VERIFIED after a restart finds the zip where it was', async (t) => {
+    const { server, client, journal, start } = await setup(t, { mqtt: false });
+    server.answer('result', 'hang');
+    const command = server.issue();
+    await until(() => server.count('result') === 1, 'the report');
+    await client.stop();
+    assert.equal(journal().phase, 'reporting');
+    server.answer('result', server.error(409, 'RESULT_NOT_VERIFIED'));
+    await start();
+    await until(ended(command), 'the end');
+    assert.equal(command.reports[0].result.logBundleId, [...server.bundles.keys()][1]);
+    assert.equal(command.starts, 1, 'nothing was collected again');
   });
 
   test('RESULT_NOT_VERIFIED twice is E_UPLOAD_FAILED', async (t) => {
@@ -250,6 +281,7 @@ describe('the final report', { concurrency: 6 }, () => {
     await until(ended(command), 'the end');
     assert.equal(command.reports[0].errorCode, 'E_UPLOAD_FAILED');
     assert.equal(command.reports[0].retryable, true);
+    assert.equal(server.count('put'), 2);
   });
 
   test('COMMAND_NOT_RUNNING asks once and then goes by the answer', async (t) => {
@@ -272,70 +304,60 @@ describe('the final report', { concurrency: 6 }, () => {
 });
 
 describe('the upload', { concurrency: 6 }, () => {
-  test('starts over when the link expired, the object is gone or the size is wrong', async (t) => {
-    const { server } = await setup(t, { mqtt: false });
-    const expired = { status: 403, body: '<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>' };
-    for (const [call, answer] of [
-      ['put', expired],
-      ['confirm', server.error(409, 'OBJECT_NOT_FOUND')],
-      ['confirm', server.error(404, 'BUNDLE_NOT_FOUND')],
-      ['confirm', server.error(409, 'SIZE_MISMATCH')],
-    ]) {
-      const before = server.count('register');
-      server.answer(call, answer);
-      const command = server.issue();
-      await until(ended(command), `the end after ${answer.body.code ?? 'an expired link'}`);
-      assert.equal(command.status, 'succeeded');
-      assert.equal(server.count('register') - before, 2);
-      const ids = server.of('register').slice(before).map((c) => c.body.bundleId);
-      assert.deepEqual(ids, [command.commandId, command.commandId]);
-    }
-  });
+  const refused = { status: 403, body: '<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>' };
 
-  test('gives up after five tries of a step, or a second bad round', async (t) => {
+  test('gets a new link once when the storage refuses the first', async (t) => {
     const { server } = await setup(t, { mqtt: false });
-    server.answer('put', ...Array(5).fill({ status: 500, body: '' }));
-    const five = server.issue();
-    await until(ended(five), 'the first');
-    assert.equal(five.reports[0].errorCode, 'E_UPLOAD_FAILED');
-    assert.equal(server.count('put'), 5);
-    for (const gap of gaps(server.of('put'))) assert.ok(gap >= 1.9 && gap < 25, `2 s apart: ${gap}`);
-
-    server.answer('confirm', server.error(409, 'OBJECT_NOT_FOUND'), server.error(409, 'OBJECT_NOT_FOUND'));
-    const rounds = server.issue();
-    await until(ended(rounds), 'the second');
-    assert.equal(rounds.reports[0].errorCode, 'E_UPLOAD_FAILED');
-    assert.equal(server.count('confirm'), 2);
-  });
-
-  test('is skipped when an earlier execution finished it', async (t) => {
-    const { server } = await setup(t, { mqtt: false });
-    const command = server.issue({ notify: false });
-    server.bundles.set(command.commandId, { status: 'received' });
-    await until(ended(command), 'the end');
-    assert.deepEqual(command.reports[0], { leaseId: command.leaseId, status: 'succeeded', result: { bundleId: command.commandId } });
-    assert.equal(server.count('put'), 0);
-  });
-
-  test('COMMAND_NOT_RUNNING at registration confirms the start again', async (t) => {
-    const { server } = await setup(t, { mqtt: false });
-    server.answer('register', server.error(409, 'COMMAND_NOT_RUNNING'));
+    server.answer('put', refused);
     const command = server.issue();
     await until(ended(command), 'the end');
     assert.equal(command.status, 'succeeded');
-    const order = server.calls.map((c) => c.call);
-    assert.deepEqual(order.slice(order.indexOf('register'), order.indexOf('put')), ['register', 'renew', 'register']);
+    const order = server.calls.map((c) => c.call).filter((c) => ['link', 'put'].includes(c));
+    assert.deepEqual(order, ['link', 'put', 'link', 'put']);
+    assert.equal(command.reports[0].result.logBundleId, [...server.bundles.keys()][1], 'the bundle of the second link');
+
+    server.answer('put', refused, refused);
+    const twice = server.issue();
+    await until(ended(twice), 'the end of the second');
+    assert.equal(twice.reports[0].errorCode, 'E_UPLOAD_FAILED');
+    assert.equal(server.count('link'), 4, 'no third link');
+  });
+
+  test('gives up after five tries of a step, 2 s apart', async (t) => {
+    const { server } = await setup(t, { mqtt: false });
+    for (const call of ['link', 'put']) {
+      const before = server.count(call);
+      server.answer(call, 'reset', ...Array(4).fill({ status: 500, body: '' }));
+      const command = server.issue();
+      await until(ended(command), `the end after five of ${call}`);
+      assert.equal(command.reports[0].errorCode, 'E_UPLOAD_FAILED');
+      assert.equal(command.reports[0].retryable, true);
+      const tries = server.of(call).slice(before);
+      assert.equal(tries.length, 5);
+      for (const gap of gaps(tries)) assert.ok(gap >= 1.9 && gap < 25, `2 s apart: ${gap}`);
+    }
+  });
+
+  test('ends at once when the link is refused, or the file for another reason than the link', async (t) => {
+    const { server } = await setup(t, { mqtt: false });
+    for (const [call, answer] of [['link', server.error(400, 'SCHEMA_INVALID')], ['link', { status: 200, body: {} }], ['put', { status: 400, body: 'EntityTooLarge' }]]) {
+      const before = server.count(call);
+      server.answer(call, answer);
+      const command = server.issue();
+      await until(ended(command), `the end after ${call} ${answer.status}`);
+      assert.equal(command.reports[0].errorCode, 'E_UPLOAD_FAILED');
+      assert.equal(server.count(call), before + 1);
+    }
   });
 });
 
 describe('when to claim', { concurrency: 6 }, () => {
   test('polls at the fallback pace without MQTT', async (t) => {
-    const { server } = await setup(t, { mqtt: false });
-    await until(() => server.count('claim') === 4, 'three polls');
-    const claims = server.of('claim');
-    assert.deepEqual(claims.map((c) => c.body.trigger), ['startup', 'poll', 'poll', 'poll']);
-    for (const gap of gaps(claims)) assert.ok(gap >= 53 && gap < 115, `60 s, times 0.9 to 1.1: ${gap}`);
-    assert.equal(claims[3].body.mqttState, 'disabled');
+    const { server, client } = await setup(t, { mqtt: false });
+    await until(() => reasons(client).length === 4, 'three polls');
+    assert.deepEqual(reasons(client), ['startup', 'poll', 'poll', 'poll']);
+    for (const gap of gaps(server.of('claim'))) assert.ok(gap >= 53 && gap < 115, `60 s, times 0.9 to 1.1: ${gap}`);
+    assert.ok(client.lines.some((l) => l.includes('claim (poll, mqtt disabled) -> HTTP 200')));
   });
 
   test('backs off after failures and is back to normal after one success', async (t) => {
@@ -396,7 +418,7 @@ describe('when to claim', { concurrency: 6 }, () => {
 
   test('a command id that is not an id is never used', async (t) => {
     const { server, client, leftovers } = await setup(t, { mqtt: false });
-    server.answer('claim', { status: 200, body: { command: { commandId: '../../x', leaseId: 'y', type: 'logs.collect' } } });
+    server.answer('claim', { status: 200, body: { command: { id: '../../x', leaseId: 'y', type: 'logs.collect' } } });
     await until(() => client.lines.some((l) => l.includes('unusable')), 'the refusal');
     assert.equal(server.count('running'), 0);
     assert.deepEqual(leftovers(), []);
@@ -432,7 +454,7 @@ describe('going down', { concurrency: 6 }, () => {
   });
 
   test('temporary files that cannot be removed do not stop the next command', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'needs file permissions' }, async (t) => {
-    const { server, root, journal } = await setup(t, { mqtt: false, sim: { slowCollectSeconds: 100 } });
+    const { server, client, root, journal } = await setup(t, { mqtt: false, sim: { slowCollectSeconds: 100 } });
     const command = server.issue();
     await until(() => journal()?.phase === 'running' && existsSync(journal().workDir), 'the work folder');
     const locked = join(root, basename(journal().workDir), 'locked');
@@ -442,7 +464,7 @@ describe('going down', { concurrency: 6 }, () => {
     try {
       command.cancelRequested = true;
       await until(() => command.status === 'cancelled', 'the report');
-      await until(() => server.of('claim').at(-1).body.trigger === 'next', 'the next claim');
+      await until(() => reasons(client).at(-1) === 'next', 'the next claim');
       assert.equal(journal(), null);
     } finally {
       chmodSync(locked, 0o700);
@@ -483,10 +505,11 @@ describe('the small rules', () => {
     const time = createTime({ secondMs: SECOND_MS, random: over.random });
     const made = [];
     const claims = createClaims({
-      time, timings: DEFAULT_TIMINGS, log: () => {}, isMqttStable: stable, onSettled: () => {}, onDeviceDisabled: () => {},
+      time, timings: DEFAULT_TIMINGS, isMqttStable: stable, describeMqtt: () => 'connected', onSettled: () => {}, onDeviceDisabled: () => {},
       onCommand: () => assert.fail('there is no command'),
-      claim: async (trigger) => {
-        made.push({ trigger, at: time.now() });
+      log: (line) => Object.assign(made.at(-1), { trigger: line.match(/^claim \((\w+), mqtt/)[1] }),
+      claim: async () => {
+        made.push({ at: time.now() });
         return answer ?? { kind: 'ok', body: { command: null, schedule: { nextPollAfterSeconds: 900 } } };
       },
     });
@@ -513,7 +536,7 @@ describe('the small rules', () => {
     stable = false;
     const lost = time.now();
     claims.mqttLost();
-    await until(() => made.length === 2, 'the first poll');
+    await until(() => made[1]?.trigger, 'the first poll');
     assert.equal(made[1].trigger, 'poll');
     assert.ok(made[1].at - lost >= 54, `0.9 of 60 s: ${made[1].at - lost}`);
   });
@@ -550,7 +573,7 @@ describe('the small rules', () => {
     stable = false;
     const connected = time.now();
     claims.mqttSubscribed();
-    await until(() => made.length === 2, 'the claim');
+    await until(() => made[1]?.trigger, 'the claim');
     assert.equal(made[1].trigger, 'resync');
     assert.ok(made[1].at - connected >= 4.5, `0.9 of 5 s: ${made[1].at - connected}`);
     await pass(20);

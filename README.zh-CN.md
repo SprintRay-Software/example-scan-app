@@ -1266,7 +1266,7 @@ SCANPRO_SCANNER_CONNECTION=usb3            # usb2 | usb3 | usbc | wifi | unknown
 
 SprintRay 技术支持可以在椅旁无人操作的情况下,向某一台电脑下发请求,目前只有一种:收集 local server 的日志。
 local server 通过 HTTPS **领取**指令,执行,上传结果并上报。**MQTT 只负责告知有指令**;轮询同样能领到,所以在
-MQTT 被拦截的网络里全部功能照常,只是慢一些。本示例实现的是 SprintRay 远程指令契约(v1.1)的客户端一侧,契约由
+MQTT 被拦截的网络里全部功能照常,只是慢一些。本示例实现的是 SprintRay 远程指令契约(v1.2)的客户端一侧,契约由
 SprintRay 提供给相关厂商。你可以把它当作自己实现时的参考,也可以用它观察服务端出问题时客户端的表现。
 
 **默认关闭。** 不打开开关时,下面的一切都不运行,不发送任何请求,`/status` 的返回也和以前完全一样。
@@ -1282,7 +1282,7 @@ env 文件读取同样的配置。
 | 配置 | |
 |---|---|
 | `SCANPRO_REMOTE_COMMANDS` | `1` 打开远程指令 |
-| `SCANPRO_REMOTE_BRAND` | 你的 local server 在远程指令与日志包路径里的 brand 段(默认 `allied-star`)。不是遥测的 brand |
+| `SCANPRO_REMOTE_BRAND` | 你的 local server 在远程指令路径里的 brand 段(默认 `allied-star`)。不是遥测的 brand |
 | `SCANPRO_REMOTE_TIMINGS` | 修改客户端的各个等待时间,格式 `name=seconds,name=seconds`;名称和契约规定的值见 [`src/remote-support/time.js`](./src/remote-support/time.js)。`sessionExpiry` 和 `renewAfter` 会覆盖服务端下发的值,这样会话丢失、凭据更换都能在几分钟内测完 |
 
 ### 它做什么
@@ -1292,14 +1292,16 @@ env 文件读取同样的配置。
 2. **写执行记录**(`<state dir>/remote-support/journal.json`):在上报开始之前写入,服务端收到最终结果后删除。
    被结束的进程在下次启动时会读到它:已完成的上传直接上报结果,更早的阶段上报 `E_INTERRUPTED` 后重新领取。
    同一个租约下不会执行两次。
-3. **执行 `logs.collect`**:读取日志,按大小上限裁剪,写成 zip,登记日志包,上传并确认。期间每 60 s 续租一次;
-   租约丢失或指令被取消时,停止工作并删除临时文件。
+3. **执行 `logs.collect`**:读取日志,按大小上限裁剪,往自己的日志里写一行时区和跳过的文件,打包成 zip,获取上传链接
+   并上传。上报结果时填写随链接返回的日志包 id,不需要再确认。期间每 60 s 续租一次;租约丢失或指令被取消时,停止
+   工作并删除临时文件。不认识的指令类型上报 `failed`、`E_INVALID_PARAMS`。
 4. **保持一条 MQTT 5 连接**(TLS 1.2 及以上,443 端口加 ALPN):持久会话,每个会话只发一次 `SUBSCRIBE`,凭据到期前
    更换,重连间隔逐次增加并带随机。
 
 日志包含本服务自己的日志(`<state dir>/remote-support/SprintRayScanService.log`),以及**编造的** ScanPro 日志和
 固件日志。不会读取你的任何文件,日志包里没有扫描数据和患者数据。API key、MQTT 用户名和上传地址的 query 都不会写进
-日志。
+日志。每次领取的原因和当时的 MQTT 状态写进这个日志,不随请求发送:请求只带 `/status` 返回的 `version`,字段名是
+`appVersion`。
 
 远程指令打开时,`GET /scanpro/v1/status` 会多一个字段 `deviceId`,和[遥测](#机器是怎么被标识的)上报的、接口路径里
 使用的是同一个值:
@@ -1318,12 +1320,12 @@ $ curl -s http://127.0.0.1:29083/scanpro/v1/status
 | 参数 | 作用 |
 |---|---|
 | `--remote-timings <list>` | 同 `SCANPRO_REMOTE_TIMINGS` |
-| `--remote-crash-at <step>` | 在某一步结束本进程:`claimed`、`running`、`collecting`、`uploading`(zip 已存入,未确认)、`uploaded`(已确认,未上报)、`reporting`、`reported` |
+| `--remote-crash-at <step>` | 在某一步结束本进程:`claimed`、`running`、`collecting`、`uploading`(zip 已存入,执行记录还没有写明)、`uploaded`(已写明,未上报)、`reporting`、`reported` |
 | `--remote-network <mode>[:<s>]` | `down`:什么都发不出去,已有连接保持打开但没有任何数据,等同拔掉网线。`mqtt-down`:只丢弃 MQTT,等同防火墙。不带秒数则一直保持到再次修改 |
 | `--remote-cut-at <step>[:<s>]` | 到达该步骤时断网(默认 60 s) |
-| `--remote-lose-response <call>` | 服务端处理了一次请求,但响应丢失:`claim`、`running`、`renew`、`result`、`credentials`、`register`、`put`、`confirm` |
+| `--remote-lose-response <call>` | 服务端处理了一次请求,但响应丢失:`claim`、`running`、`renew`、`result`、`credentials`、`link`(上传链接)、`put` |
 | `--remote-slow-collect <s>` | 收集日志耗时这么久,留出取消或断电的时间 |
-| `--remote-scanner <connected\|busy\|none>` | `none`:固件日志上报为缺失;`busy`:上报为占用 |
+| `--remote-scanner <connected\|busy\|none>` | `none` 和 `busy` 都会跳过固件日志,写明的原因不同 |
 | `--remote-log-size <MB>` | 增加无法压缩的日志,用来达到大小上限 |
 | `--remote-no-logs` | 没有日志目录 |
 
@@ -1342,7 +1344,8 @@ curl -s -X POST $B -d '{"network":"up"}'
 ### 超出契约的部分
 
 - **这些开关、等待时间配置和 `/_sim/remote-support`** 只存在于本示例。
-- **没有模拟**:收集线程的低优先级,以及系统代理设置。
+- **没有模拟**:收集线程的低优先级,系统代理设置,以及没有指令时的上传(崩溃后和正常退出后)。后者使用同一个上传
+  链接接口。
 
 ## 退出码
 

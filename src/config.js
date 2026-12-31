@@ -189,8 +189,8 @@ export function loadOtaSimEnv(env = process.env) {
   return patch;
 }
 
-// The brand segment of the remote-command and log-bundle paths. Not the telemetry brand above: the
-// contract registers this integration's local server under its own name.
+// The brand segment of the remote-command paths. Not the telemetry brand above: the contract
+// registers this integration's local server under its own name.
 export const DEFAULT_REMOTE_BRAND = 'allied-star';
 
 /**

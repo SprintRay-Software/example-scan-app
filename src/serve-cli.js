@@ -117,12 +117,12 @@ export const SERVE_USAGE = `Run the ScanPro local HTTP service (loopback only):
                            pull the network when that step is reached (default 60 s)
     --remote-lose-response <call>
                            lose one answer: claim | running | renew | result | credentials |
-                           register | put | confirm
+                           link | put
     --remote-slow-collect <s>
                            collecting the logs takes this long
     --remote-scanner <connected|busy|none>
                            whether the firmware log can be read (default connected)
-    --remote-log-size <MB> add this much log that does not compress, to reach the size limits
+    --remote-log-size <MB> add this much log that does not compress, to reach the size limit
     --remote-no-logs       there is no log folder
     -h, --help             show this help`;
 

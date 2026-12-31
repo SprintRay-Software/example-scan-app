@@ -1,5 +1,5 @@
-// A zip writer on Node's own zlib: DEFLATE, no zip64, no encryption — all a log bundle needs
-// (at most 200 files and 50 MiB).
+// A zip writer on Node's own zlib: DEFLATE, no zip64, no encryption — all a log bundle of at most
+// 50 MiB needs.
 //
 // Files are compressed one by one before anything is laid out, because the size rules of §9.3 are
 // about the compressed total: dropping a file from the list must not mean compressing the rest again.
