@@ -29,8 +29,11 @@ can reach a desktop scanner, alongside the URL scheme (see
 [Local HTTP service](#local-http-service-127001)) — including a simulation of its **app update
 (OTA)** routes, with switches for every failure DS has to handle (see [OTA (update)](#ota-update)),
 and its **continue-last-scan lookup** (see [Continue last scan (rescan)](#continue-last-scan-rescan)).
+It can also play the client of SprintRay's **remote commands**, off by default (see
+[Remote commands](#remote-commands)).
 
-The CLI and its core are **zero-dependency** (Node.js ≥ 18 built-ins only). Electron is an optional
+The CLI and its core use **Node.js ≥ 18 built-ins only**. The one runtime dependency is `mqtt`, loaded
+only when remote commands are on; everything else runs without `npm install`. Electron is an optional
 `devDependency`, pulled in only for the UI; `electron-builder` only for packaging.
 
 ## How the integration works
@@ -788,6 +791,7 @@ $ curl -s http://127.0.0.1:29083/scanpro/v1/status
 | `running` | bool | ScanPro is running |
 | `installed` | bool | ScanPro is installed |
 | `version` | string | ScanPro's version |
+| `deviceId` | string | only with [remote commands](#remote-commands) on: the id of this computer |
 
 ### `POST /scanpro/v1/start`
 
@@ -1389,6 +1393,99 @@ raw machine identifier leaves the host, and `installationId` is a uuid generated
 persisted in `identity.json` under `~/.sprintray-scanpro-example/` — the app's user-data directory
 in a packaged build — which is what keeps them stable across restarts and upgrades. A machine whose
 id cannot be read falls back to a persisted random uuid: still stable for this install.
+
+## Remote commands
+
+SprintRay support can ask one computer for something without anybody at the chair: today, for the
+local server's logs. The local server **claims** the command over HTTPS, runs it, uploads the result
+and reports. **MQTT only says that there is a command**; polling finds it as well, so everything
+works where MQTT is blocked, only later. This example plays the client side of SprintRay's
+remote-command contract (v1.1), which SprintRay hands to the vendors it concerns. Use it as the
+reference for your own implementation, and to see what a server in trouble does to it.
+
+**Off by default.** Without the switch nothing below runs, nothing is sent, and `/status` answers as
+it always did.
+
+```sh
+npm run serve -- --remote-commands                  # or SCANPRO_REMOTE_COMMANDS=1 in .env
+npm run serve -- --remote-commands --sim-control    # with the control route below
+```
+
+It uses the `SCANPRO_BASE_URL` and `SCANPRO_API_KEY` every other call uses; `serve` stops with an
+error when one of them is missing. The desktop app reads the same settings from its env file.
+
+| Setting | |
+|---|---|
+| `SCANPRO_REMOTE_COMMANDS` | `1` switches remote commands on |
+| `SCANPRO_REMOTE_BRAND` | your local server's segment of the remote-command and log-bundle paths (default `allied-star`). Not the telemetry brand |
+| `SCANPRO_REMOTE_TIMINGS` | changes the client's waits, as `name=seconds,name=seconds`; the names and the contract's values are in [`src/remote-support/time.js`](./src/remote-support/time.js). `sessionExpiry` and `renewAfter` override what the server sends, so that a lost session or a credential renewal can be tested in minutes |
+
+### What it does
+
+1. **Claims** at startup, after every MQTT connection, when notified, after each command, and on the
+   schedule of the last response. Never twice within 5 s.
+2. **Writes the journal** (`<state dir>/remote-support/journal.json`) before it reports the start,
+   and removes it once the server has the final report. A process that was killed finds it at the
+   next start: a finished upload is reported as it is, anything earlier is reported as
+   `E_INTERRUPTED` and claimed again. Nothing runs twice under one lease.
+3. **Runs `logs.collect`**: reads the logs, trims them to the size limits, writes the zip, registers
+   the bundle, uploads it and confirms it. The lease is renewed every 60 s meanwhile; losing it, or a
+   cancelled command, stops the work and removes the temporary files.
+4. **Holds one MQTT 5 connection** (TLS 1.2+, port 443 with ALPN): persistent session, one `SUBSCRIBE`
+   per session, credentials renewed before they run out, reconnects with a growing, random wait.
+
+The logs are this service's own (`<state dir>/remote-support/SprintRayScanService.log`) plus
+**made-up** ScanPro and firmware logs. No file of yours is read, and no scan or patient data is in
+the bundle. The API key, the MQTT user name and the query of the upload URL are never logged.
+
+`GET /scanpro/v1/status` gets one more field while remote commands are on, the `deviceId`
+[telemetry](#what-identifies-the-machine) reports and the API paths carry:
+
+```console
+$ curl -s http://127.0.0.1:29083/scanpro/v1/status
+{"service":"SprintRayScanService","running":false,"installed":true,"version":"1.0.45.0","deviceId":"9f2b7c1a…"}
+```
+
+Two services on one computer share that `deviceId`. Give the second one its own `--state-dir`: the
+journal belongs to one process.
+
+### Simulator switches
+
+**None of these exist on a real SprintRayScanService.** They place a crash or a lost network exactly
+where the contract says what must happen next.
+
+| Flag | Effect |
+|---|---|
+| `--remote-timings <list>` | the same as `SCANPRO_REMOTE_TIMINGS` |
+| `--remote-crash-at <step>` | kill this process at a step: `claimed`, `running`, `collecting`, `uploading` (the zip is stored, not confirmed), `uploaded` (confirmed, not reported), `reporting`, `reported` |
+| `--remote-network <mode>[:<s>]` | `down`: nothing gets out, and open connections stay open and silent, like a pulled cable. `mqtt-down`: only MQTT is swallowed, like a firewall. Without seconds, until changed |
+| `--remote-cut-at <step>[:<s>]` | pull the network when that step is reached (default 60 s) |
+| `--remote-lose-response <call>` | the server handles one request and the answer is lost: `claim`, `running`, `renew`, `result`, `credentials`, `register`, `put`, `confirm` |
+| `--remote-slow-collect <s>` | collecting takes this long: time to cancel, or to pull the plug |
+| `--remote-scanner <connected\|busy\|none>` | `none` reports the firmware log as missing; `busy` reports it as busy |
+| `--remote-log-size <MB>` | add log that does not compress, to reach the size limits |
+| `--remote-no-logs` | there is no log folder |
+
+With `--sim-control` they can be changed while it runs, and the client can be watched:
+
+```sh
+B=http://127.0.0.1:29083/scanpro/v1/_sim/remote-support
+curl -s $B                                                       # MQTT state, next claim, running command
+curl -s -X POST $B -d '{"network":"down","networkSeconds":300}'  # pull the cable for 5 min
+curl -s -X POST $B -d '{"network":"mqtt-down"}'                  # a firewall that drops MQTT
+curl -s -X POST $B -d '{"network":"up"}'
+```
+
+`npm test` runs the client against a fake server and a fake MQTT broker on this computer, on a clock
+fifty times faster, kills and restarts included.
+
+### Where this goes beyond the contract
+
+- **The switches, the timings and `/_sim/remote-support`** exist only here.
+- **An item of `result.truncated` is `{ "path": … }`.** The contract does not define its fields.
+- **A final report the server refuses with a `400`** is replaced once by `E_INTERNAL` and then
+  dropped, so that one bad report cannot block every later command.
+- **Not simulated**: the lower priority of the collecting thread, and the system's proxy settings.
 
 ## Exit codes
 

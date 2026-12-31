@@ -23,9 +23,11 @@ https://github.com/user-attachments/assets/80a45043-70d4-439b-bcf5-5d6698d452ce
 两个前端还都会提供 **`127.0.0.1` 上的本机 HTTP 服务** —— 除 URL scheme 之外,Web 端触达桌面扫描仪的
 第二条路径(见[本机 HTTP 服务](#本机-http-服务127001)),其中包括对其**应用更新(OTA)**接口的模拟,带有 DS
 需要处理的每一种失败的开关(见 [OTA(更新)](#ota更新)),以及**继续上次扫描的查询接口**(见
-[继续上次扫描(rescan)](#继续上次扫描rescan))。
+[继续上次扫描(rescan)](#继续上次扫描rescan))。它还可以充当 SprintRay **远程指令**的客户端,默认关闭(见
+[远程指令](#远程指令))。
 
-命令行及其核心为**零依赖**(仅 Node.js ≥ 18 内置能力);Electron 仅作为可选的 `devDependency`,只在
+命令行及其核心**只用 Node.js ≥ 18 的内置能力**。唯一的运行时依赖是 `mqtt`,只有打开远程指令时才会加载;其余功能
+不需要 `npm install`。Electron 仅作为可选的 `devDependency`,只在
 运行 UI 时才需要,`electron-builder` 只在打包时才需要。
 
 ## 集成流程
@@ -722,6 +724,7 @@ $ curl -s http://127.0.0.1:29083/scanpro/v1/status
 | `running` | bool | ScanPro 正在运行 |
 | `installed` | bool | ScanPro 已安装 |
 | `version` | string | ScanPro 版本号 |
+| `deviceId` | string | 仅在打开[远程指令](#远程指令)时返回:这台电脑的标识 |
 
 ### `POST /scanpro/v1/start`
 
@@ -1258,6 +1261,90 @@ SCANPRO_SCANNER_CONNECTION=usb3            # usb2 | usb3 | usbc | wifi | unknown
 不会离开本机;`installationId` 是只生成一次的 uuid。两者都写在 `~/.sprintray-scanpro-example/` 下的
 `identity.json`(打包版则在应用的用户数据目录),这正是它们能在重启、升级后保持不变的原因。读不到机器
 标识的机器会退化为一个落盘的随机 uuid:对这次安装依然稳定。
+
+## 远程指令
+
+SprintRay 技术支持可以在椅旁无人操作的情况下,向某一台电脑下发请求,目前只有一种:收集 local server 的日志。
+local server 通过 HTTPS **领取**指令,执行,上传结果并上报。**MQTT 只负责告知有指令**;轮询同样能领到,所以在
+MQTT 被拦截的网络里全部功能照常,只是慢一些。本示例实现的是 SprintRay 远程指令契约(v1.1)的客户端一侧,契约由
+SprintRay 提供给相关厂商。你可以把它当作自己实现时的参考,也可以用它观察服务端出问题时客户端的表现。
+
+**默认关闭。** 不打开开关时,下面的一切都不运行,不发送任何请求,`/status` 的返回也和以前完全一样。
+
+```sh
+npm run serve -- --remote-commands                  # 或在 .env 里设 SCANPRO_REMOTE_COMMANDS=1
+npm run serve -- --remote-commands --sim-control    # 同时挂载下面的控制路由
+```
+
+它使用和其他调用相同的 `SCANPRO_BASE_URL` 与 `SCANPRO_API_KEY`;缺任何一个,`serve` 会报错退出。桌面应用从自己的
+env 文件读取同样的配置。
+
+| 配置 | |
+|---|---|
+| `SCANPRO_REMOTE_COMMANDS` | `1` 打开远程指令 |
+| `SCANPRO_REMOTE_BRAND` | 你的 local server 在远程指令与日志包路径里的 brand 段(默认 `allied-star`)。不是遥测的 brand |
+| `SCANPRO_REMOTE_TIMINGS` | 修改客户端的各个等待时间,格式 `name=seconds,name=seconds`;名称和契约规定的值见 [`src/remote-support/time.js`](./src/remote-support/time.js)。`sessionExpiry` 和 `renewAfter` 会覆盖服务端下发的值,这样会话丢失、凭据更换都能在几分钟内测完 |
+
+### 它做什么
+
+1. **领取**:启动时、每次 MQTT 连上后、收到通知时、每条指令结束后,以及按上一次响应给出的间隔。两次领取至少相隔
+   5 s。
+2. **写执行记录**(`<state dir>/remote-support/journal.json`):在上报开始之前写入,服务端收到最终结果后删除。
+   被结束的进程在下次启动时会读到它:已完成的上传直接上报结果,更早的阶段上报 `E_INTERRUPTED` 后重新领取。
+   同一个租约下不会执行两次。
+3. **执行 `logs.collect`**:读取日志,按大小上限裁剪,写成 zip,登记日志包,上传并确认。期间每 60 s 续租一次;
+   租约丢失或指令被取消时,停止工作并删除临时文件。
+4. **保持一条 MQTT 5 连接**(TLS 1.2 及以上,443 端口加 ALPN):持久会话,每个会话只发一次 `SUBSCRIBE`,凭据到期前
+   更换,重连间隔逐次增加并带随机。
+
+日志包含本服务自己的日志(`<state dir>/remote-support/SprintRayScanService.log`),以及**编造的** ScanPro 日志和
+固件日志。不会读取你的任何文件,日志包里没有扫描数据和患者数据。API key、MQTT 用户名和上传地址的 query 都不会写进
+日志。
+
+远程指令打开时,`GET /scanpro/v1/status` 会多一个字段 `deviceId`,和[遥测](#机器是怎么被标识的)上报的、接口路径里
+使用的是同一个值:
+
+```console
+$ curl -s http://127.0.0.1:29083/scanpro/v1/status
+{"service":"SprintRayScanService","running":false,"installed":true,"version":"1.0.45.0","deviceId":"9f2b7c1a…"}
+```
+
+同一台电脑上的两个服务共用这个 `deviceId`。请给第二个服务单独的 `--state-dir`:一份执行记录只属于一个进程。
+
+### 模拟器开关
+
+**真实的 SprintRayScanService 上没有这些开关。** 它们用来把崩溃或断网精确地放在契约规定了后续行为的位置。
+
+| 参数 | 作用 |
+|---|---|
+| `--remote-timings <list>` | 同 `SCANPRO_REMOTE_TIMINGS` |
+| `--remote-crash-at <step>` | 在某一步结束本进程:`claimed`、`running`、`collecting`、`uploading`(zip 已存入,未确认)、`uploaded`(已确认,未上报)、`reporting`、`reported` |
+| `--remote-network <mode>[:<s>]` | `down`:什么都发不出去,已有连接保持打开但没有任何数据,等同拔掉网线。`mqtt-down`:只丢弃 MQTT,等同防火墙。不带秒数则一直保持到再次修改 |
+| `--remote-cut-at <step>[:<s>]` | 到达该步骤时断网(默认 60 s) |
+| `--remote-lose-response <call>` | 服务端处理了一次请求,但响应丢失:`claim`、`running`、`renew`、`result`、`credentials`、`register`、`put`、`confirm` |
+| `--remote-slow-collect <s>` | 收集日志耗时这么久,留出取消或断电的时间 |
+| `--remote-scanner <connected\|busy\|none>` | `none`:固件日志上报为缺失;`busy`:上报为占用 |
+| `--remote-log-size <MB>` | 增加无法压缩的日志,用来达到大小上限 |
+| `--remote-no-logs` | 没有日志目录 |
+
+加上 `--sim-control` 后,可以在运行中修改这些开关,并查看客户端的状态:
+
+```sh
+B=http://127.0.0.1:29083/scanpro/v1/_sim/remote-support
+curl -s $B                                                       # MQTT 状态、下一次领取、正在执行的指令
+curl -s -X POST $B -d '{"network":"down","networkSeconds":300}'  # 拔掉网线 5 min
+curl -s -X POST $B -d '{"network":"mqtt-down"}'                  # 丢弃 MQTT 的防火墙
+curl -s -X POST $B -d '{"network":"up"}'
+```
+
+`npm test` 在本机用假的服务端和假的 MQTT broker 运行这个客户端,时钟快五十倍,包括结束进程再启动的情况。
+
+### 超出契约的部分
+
+- **这些开关、等待时间配置和 `/_sim/remote-support`** 只存在于本示例。
+- **`result.truncated` 的每一项是 `{ "path": … }`。** 契约没有定义它的字段。
+- **最终结果被服务端以 `400` 拒绝时**,改报一次 `E_INTERNAL`,仍被拒绝则放弃,避免一条错误的上报挡住后面所有指令。
+- **没有模拟**:收集线程的低优先级,以及系统代理设置。
 
 ## 退出码
 
